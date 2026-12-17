@@ -39,6 +39,8 @@ curl -X PUT http://localhost:20128/api/settings/proxy \
 
 Test proxy connection
 
+Tests connectivity for a proxy or relay. When `proxyId` is provided, resolves the saved host, type, and credentials from the registry instead of letting caller fields override the persisted destination. For relays, rejects unusable local tokens early and runs a direct target-free challenge check (`x-omniroute-relay-check`) on Cloudflare 401/403 responses to surface `authStatus`.
+
 ```bash
 curl -X POST http://localhost:20128/api/settings/proxy/test \
   -H "Authorization: Bearer $OMNIROUTE_TOKEN" \
