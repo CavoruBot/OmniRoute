@@ -389,6 +389,38 @@ test("provider health autopilot action clears cooldown with stale-state protecti
   assert.equal(updated.testStatus, "active");
 });
 
+test("provider health autopilot treats a restricted Kimi account as terminal", async () => {
+  const connection = await providersDb.createProviderConnection({
+    provider: "kimi-coding-apikey",
+    authType: "apikey",
+    name: "restricted-kimi",
+    apiKey: "synthetic-kimi-restricted-key",
+    isActive: true,
+    testStatus: "deactivated",
+    lastError: "account deactivated by the provider",
+    lastErrorType: "account_deactivated",
+  });
+
+  const report = await autopilot.buildProviderHealthAutopilotReport({ includeHealthy: true });
+
+  const terminalIssue = report.providers
+    .flatMap((entry) => entry.issues)
+    .find(
+      (issue) =>
+        issue.kind === "terminal_connection_error" &&
+        issue.target.connectionId === String(connection.id)
+    );
+  assert.ok(terminalIssue);
+  assert.equal(findAction(report, "clear_connection_cooldown"), null);
+  assert.equal(findAction(report, "clear_stale_connection_error"), null);
+
+  const row = (await providersDb.getProviderConnectionById(String(connection.id))) as Record<
+    string,
+    unknown
+  >;
+  assert.equal(row.testStatus, "deactivated");
+});
+
 test("provider health autopilot action rejects cross-site mutations", async () => {
   // Cross-site origin validation for browser mutations is centralized in the authz
   // pipeline (#5278): the per-route same-origin check was removed from the actions

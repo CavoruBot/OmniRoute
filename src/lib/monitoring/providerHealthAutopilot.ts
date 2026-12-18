@@ -3,7 +3,10 @@ import { createHash } from "crypto";
 import { getProviderConnections, updateProviderConnection } from "@/lib/db/providers";
 import { getCachedProviderConnectionById } from "@/lib/db/readCache";
 import { isRetestAutoDisabledEnabled } from "@/lib/credentialHealth/retestAutoDisabledFlag";
-import { isKimiCodingProvider } from "@omniroute/open-sse/services/kimiAccountPolicy.ts";
+import {
+  isKimiAccountRestricted,
+  isKimiCodingProvider,
+} from "@omniroute/open-sse/services/kimiAccountPolicy.ts";
 import { applyOperatorActivationIntent } from "@/lib/providers/operatorDisable";
 import { toNumberOrNull } from "@/shared/utils/numeric";
 import { clearProviderFailure, clearModelLock } from "@omniroute/open-sse/services/accountFallback";
@@ -199,7 +202,9 @@ function isTerminalConnection(connection: JsonRecord): boolean {
   const status = toString(connection.testStatus)?.toLowerCase();
   const errorType = toString(connection.lastErrorType)?.toLowerCase();
   return Boolean(
-    (status && TERMINAL_STATUSES.has(status)) || (errorType && TERMINAL_STATUSES.has(errorType))
+    (status && TERMINAL_STATUSES.has(status)) ||
+    (errorType && TERMINAL_STATUSES.has(errorType)) ||
+    isKimiAccountRestricted(connection.provider, connection.testStatus)
   );
 }
 
