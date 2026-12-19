@@ -702,8 +702,11 @@ export async function dispatchWithCooldownRetry(opts: {
         if (granted) {
           state.accountQueueTurn = granted;
           state.accountQueueTarget = granted.target;
-          // Repeat eligibility checks for the same undelivered request. No upstream attempt is replayed.
-          setTry--;
+          // Repeat eligibility checks for the same undelivered request on the same
+          // set index. No upstream attempt is replayed and no retry budget is spent,
+          // so the counter must not move: the `while` loop has no compensating
+          // increment, and a decrement here would push it negative and let the
+          // bottom `setTry < maxSetRetries` gate run an extra set retry (#18668).
           continue;
         }
         if (
