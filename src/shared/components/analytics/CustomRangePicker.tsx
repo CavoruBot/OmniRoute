@@ -24,7 +24,7 @@ function toLocalDatetime(iso: string, timeZone: string): string {
   return Number.isFinite(date.getTime()) ? toDisplayDateTime(date, timeZone).slice(0, 16) : "";
 }
 
-function getPresetRange(preset: string, timeZone: string): { start: string; end: Date } {
+function getPresetRange(preset: string, timeZone: string): { start: Date; end: Date } {
   // Treat the selected zone's wall clock as UTC for calendar arithmetic.
   const end = new Date();
   const wallNow = toDisplayDateTime(end, timeZone);
@@ -38,7 +38,7 @@ function getPresetRange(preset: string, timeZone: string): { start: string; end:
       const midnight = fromDisplayDateTime(`${wallNow.slice(0, 10)}T00:00`, timeZone);
       start.setUTCDate(start.getUTCDate() - 1);
       return {
-        start: `${start.toISOString().slice(0, 10)}T00:00`,
+        start: fromDisplayDateTime(`${start.toISOString().slice(0, 10)}T00:00`, timeZone),
         end: new Date(midnight.getTime() - 1),
       };
     }
@@ -60,7 +60,10 @@ function getPresetRange(preset: string, timeZone: string): { start: string; end:
       start.setUTCDate(start.getUTCDate() - 7);
   }
 
-  return { start: start.toISOString().slice(0, 16), end };
+  return {
+    start: fromDisplayDateTime(start.toISOString().slice(0, 16), timeZone),
+    end,
+  };
 }
 
 /**
@@ -102,13 +105,17 @@ function RangeForm({
   const timeZone = useDisplayTimeZone();
   const originalLocalStart = toLocalDatetime(start, timeZone);
   const originalLocalEnd = toLocalDatetime(end, timeZone);
-  const [localStart, setLocalStart] = useState(originalLocalStart);
-  // Presets have an exact inclusive end even though the input displays minutes.
+  // Presets keep exact inclusive endpoints even though the inputs display minutes.
+  const [localStart, setLocalStart] = useState<string | Date>(originalLocalStart);
   const [localEnd, setLocalEnd] = useState<string | Date>(originalLocalEnd);
 
   // The displayed minute can represent two instants during a fall-back overlap.
   const startInstant =
-    localStart === originalLocalStart ? new Date(start) : fromDisplayDateTime(localStart, timeZone);
+    typeof localStart !== "string"
+      ? localStart
+      : localStart === originalLocalStart
+        ? new Date(start)
+        : fromDisplayDateTime(localStart, timeZone);
   const endInstant =
     typeof localEnd !== "string"
       ? localEnd
@@ -167,7 +174,11 @@ function RangeForm({
         <Input
           type="datetime-local"
           label={t("rangeStart")}
-          value={localStart}
+          value={
+            typeof localStart === "string"
+              ? localStart
+              : toDisplayDateTime(localStart, timeZone).slice(0, 16)
+          }
           onChange={(e) => setLocalStart(e.target.value)}
         />
         <Input

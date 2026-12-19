@@ -160,6 +160,32 @@ test("appearance and custom ranges share the display zone, including cross-tab c
     assert.deepEqual(applyOverlap(), [originalStart, "2025-11-02T05:31:00.000Z"]);
   });
 
+  await t.test("preset range survives a display-zone change while the panel is open", async () => {
+    const changeZone = async (zone: string) => {
+      window.localStorage.setItem(STORAGE_KEY, zone);
+      await act(async () => {
+        window.dispatchEvent(new window.StorageEvent("storage", { key: STORAGE_KEY }));
+      });
+    };
+    const applyRange = () =>
+      screen.getByRole<HTMLButtonElement>("button", { name: messages.analytics.rangeApply });
+
+    await changeZone("UTC");
+    fireEvent.click(screen.getByRole("button", { name: messages.analytics.rangeToday }));
+    assert.equal(start().value, "2025-03-10T00:00");
+    assert.equal(end().value, "2025-03-10T02:30");
+
+    await changeZone("America/New_York");
+    assert.equal(start().value, "2025-03-09T20:00");
+    assert.equal(end().value, "2025-03-09T22:30");
+    assert.equal(applyRange().disabled, false);
+    fireEvent.click(applyRange());
+    assert.deepEqual(onApply.mock.calls.at(-1)?.arguments, [
+      "2025-03-10T00:00:00.000Z",
+      "2025-03-10T02:30:45.123Z",
+    ]);
+  });
+
   view.rerender(controls(false));
   window.localStorage.setItem(STORAGE_KEY, "Asia/Tokyo");
   await act(async () => {
