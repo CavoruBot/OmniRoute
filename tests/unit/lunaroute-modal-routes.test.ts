@@ -132,6 +132,12 @@ test("LunaRoute /v1/images/edits uploads source bytes before editing by image id
   );
   assert.equal(response.status, 200);
   assert.equal((await response.json()).data[0].url, "https://images.example/edited.png");
+  // The meta header reports the provider alias (lr), matching every other route.
+  assert.equal(response.headers.get("X-OmniRoute-Provider"), "lr");
+  assert.equal(response.headers.get("X-OmniRoute-Model"), "qwen-image-edit-2511");
+  assert.equal(response.headers.get("X-OmniRoute-Cost-Status"), "unknown");
+  assert.equal(response.headers.get("X-OmniRoute-Response-Cost"), null);
+  assert.ok(response.headers.get("X-OmniRoute-Request-Id"));
   assertUploadThenEdit(calls);
 });
 
