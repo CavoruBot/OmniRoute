@@ -343,3 +343,38 @@ test("images dropped, then a 429, then a success: the third send keeps the reduc
   assert.equal(reported._toolNameMap?.get("Read"), "read", "the reported body keeps the map");
   assert.equal(Object.keys(reported).includes("_toolNameMap"), false, "the map is not enumerable");
 });
+
+test("a history resend releases the refused response body", async () => {
+  const refused = new Response(err(400, "Too many images").body, { status: 400 });
+  const { response } = await applyHistoryRecovery({
+    response: refused,
+    url: "https://relay.example/v1/messages",
+    provider: "anthropic-compatible-relay",
+    body: claudeHistory(10),
+    fetchOptions: {},
+    fetchFn: async () => new Response(OK.body, { status: 200 }),
+    serializeBody: (next) => JSON.stringify(next),
+    dropped: new Set(),
+  });
+  assert.equal(response.status, 200);
+  assert.equal(refused.bodyUsed, true, "the replaced response body is released");
+});
+
+test("a history resend logs a redacted URL", async () => {
+  const messages = [];
+  const { response } = await applyHistoryRecovery({
+    response: new Response(err(400, "Too many images").body, { status: 400 }),
+    url: "https://relay.example/v1/messages?api_key=SECRET123",
+    provider: "anthropic-compatible-relay",
+    body: claudeHistory(10),
+    fetchOptions: {},
+    fetchFn: async () => new Response(OK.body, { status: 200 }),
+    serializeBody: (next) => JSON.stringify(next),
+    dropped: new Set(),
+    log: { info: (_tag, message) => messages.push(message) },
+  });
+  assert.equal(response.status, 200);
+  assert.equal(messages.length, 1);
+  assert.ok(messages[0].includes("[REDACTED]"));
+  assert.ok(!messages[0].includes("SECRET123"));
+});

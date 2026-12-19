@@ -7,6 +7,7 @@
 //   429/529 on a request with speed:fast  -> the same request on standard speed
 // Each feature is dropped at most once per execute(); `dropped` lets a re-run keep it dropped.
 import { readErrorBodyText } from "../../utils/error.ts";
+import { redactUrlQuerySecrets } from "../../utils/errorSanitization.ts";
 
 type Body = Record<string, unknown>;
 
@@ -164,6 +165,8 @@ export interface ClaudeFeatureRecoveryParams {
   serializeBody: (body: unknown) => string | Promise<string>;
   /** Features already dropped in this execute() (mutated). */
   dropped: Set<string>;
+  /** When true, the caller (a combo) owns the 429/529 decision: no standard-speed resend. */
+  skipUpstreamRetry?: boolean;
   log?: { info?: (tag: string, message: string) => void } | null;
 }
 
@@ -223,13 +226,23 @@ export async function applyClaudeFeatureRecovery(
     status === 400 || status === 422
       ? await readErrorBodyText(response.clone()).catch(() => "")
       : "";
-  const { next, applied } = stripRefused(record, refusedFeatures(record, status, errText), dropped);
+  const keys = refusedFeatures(record, status, errText);
+  // A combo that asked the executor not to retry owns the 429/529 decision; a
+  // standard-speed resend behind its back would bypass that.
+  if (params.skipUpstreamRetry) {
+    const speed = keys.indexOf("speed");
+    if (speed >= 0) keys.splice(speed, 1);
+  }
+  const { next, applied } = stripRefused(record, keys, dropped);
   if (applied.length === 0) return unchanged;
   for (const key of applied) dropped.add(key);
+  // The resend replaces this response: release its body so a refused body that never
+  // closes does not stay open. `readErrorBodyText` read a clone, not this branch.
+  void response.body?.cancel().catch(() => undefined);
 
   params.log?.info?.(
     "CLAUDE_FEATURE_RETRY",
-    `Upstream ${status} refused ${applied.join(", ")} on ${params.url}, retrying once without it`
+    `Upstream ${status} refused ${applied.join(", ")} on ${redactUrlQuerySecrets(params.url)}, retrying once without it`
   );
   const retryBody = await params.serializeBody(next);
   return {

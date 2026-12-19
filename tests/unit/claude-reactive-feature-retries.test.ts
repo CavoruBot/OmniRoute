@@ -18,6 +18,9 @@ process.env.DATA_DIR = TEST_DATA_DIR;
 
 const core = await import("../../src/lib/db/core.ts");
 const { DefaultExecutor } = await import("../../open-sse/executors/default.ts");
+const { applyClaudeFeatureRecovery } = await import(
+  "../../open-sse/executors/base/claudeFeatureRecovery.ts"
+);
 
 const originalFetch = globalThis.fetch;
 test.after(() => {
@@ -36,7 +39,7 @@ const tool = (name, input_schema = schema) => ({ name, description: `${name} too
 
 // One execute() on an anthropic-compatible relay (or the given provider); `replies` answer the
 // upstream calls in order.
-async function send(body, replies, provider = "anthropic-compatible-relay") {
+async function send(body, replies, provider = "anthropic-compatible-relay", extra = {}) {
   const sent = [];
   globalThis.fetch = async (_url, init = {}) => {
     sent.push(JSON.parse(String(init.body)));
@@ -55,6 +58,7 @@ async function send(body, replies, provider = "anthropic-compatible-relay") {
         apiKey: "test-key",
         providerSpecificData: { baseUrl: "https://relay.example/v1" },
       },
+      ...extra,
     });
     return { sent, status: response.status };
   } finally {
@@ -291,4 +295,56 @@ test(`${provider}: the web-search wording is sent once, with the search blocks s
   assert.equal(sent.length, 1);
   assert.equal(status, 400);
   assert.ok(JSON.stringify(sent[0]).includes("web_search_tool_result"));
+});
+
+test("a combo that owns the retry keeps the fast-mode 429", async () => {
+  const refusal = { ...err(429, "overloaded"), headers: stays };
+  const r = await send(
+    { ...base(), speed: "fast" },
+    [refusal, OK],
+    "anthropic-compatible-relay",
+    { skipUpstreamRetry: true }
+  );
+  assert.equal(r.sent.length, 1);
+  assert.equal(r.status, 429);
+  assert.equal(r.sent[0].speed, "fast");
+});
+
+test("a feature resend releases the refused response body", async () => {
+  const refused = new Response(
+    err(400, "Input tag 'tool_reference' found using 'type'").body,
+    { status: 400 }
+  );
+  const { response } = await applyClaudeFeatureRecovery({
+    response: refused,
+    url: "https://relay.example/v1/messages",
+    provider: "anthropic-compatible-relay",
+    body: withToolSearch(),
+    fetchOptions: {},
+    fetchFn: async () => new Response(OK.body, { status: 200 }),
+    serializeBody: (next) => JSON.stringify(next),
+    dropped: new Set(),
+  });
+  assert.equal(response.status, 200);
+  assert.equal(refused.bodyUsed, true, "the replaced response body is released");
+});
+
+test("a feature resend logs a redacted URL", async () => {
+  const messages = [];
+  const { response } = await applyClaudeFeatureRecovery({
+    response: new Response(err(429, "overloaded").body, { status: 429 }),
+    url: "https://relay.example/v1/messages?key=SECRET123&sig=abc",
+    provider: "anthropic-compatible-relay",
+    body: { ...base(), speed: "fast" },
+    fetchOptions: {},
+    fetchFn: async () => new Response(OK.body, { status: 200 }),
+    serializeBody: (next) => JSON.stringify(next),
+    dropped: new Set(),
+    log: { info: (_tag, message) => messages.push(message) },
+  });
+  assert.equal(response.status, 200);
+  assert.equal(messages.length, 1);
+  assert.ok(messages[0].includes("[REDACTED]"));
+  assert.ok(!messages[0].includes("SECRET123"));
+  assert.ok(!messages[0].includes("sig=abc"));
 });
