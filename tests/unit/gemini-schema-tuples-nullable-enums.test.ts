@@ -6,12 +6,23 @@ const { cleanJSONSchemaForAntigravity: clean } =
 const { coerceSchemaValueShapes } =
   await import("../../open-sse/translator/helpers/schemaValueShapes.ts");
 const { normalizeCodexTools } = await import("../../open-sse/executors/codex/tools.ts");
+const { stripGeminiPlaceholderArgs } =
+  await import("../../open-sse/translator/helpers/geminiPlaceholderArgs.ts");
 
 type Schema = {
   type?: string;
   enum?: string[];
   items: { type: string };
   properties: { range: { items: { type: string }; prefixItems?: unknown } };
+};
+
+// Count every path through the derived graph, the way a cleaner pass without a
+// visited set visits it. A second path to a nested tuple doubles this per level.
+const countPaths = (value: unknown): number => {
+  if (!value || typeof value !== "object") return 1;
+  let count = 0;
+  for (const child of Object.values(value)) count += countPaths(child);
+  return count;
 };
 
 // Claude Code describes `[start_line, end_line]` ranges with prefixItems. Gemini has no tuple
@@ -33,6 +44,26 @@ test("prefixItems of mixed types keeps the most informative element schema", () 
     prefixItems: [{ type: "string" }, { type: "object", properties: { a: { type: "integer" } } }],
   }) as Schema;
   assert.equal(out.items.type, "object");
+});
+
+// Two object variants tie on the selector score; the one with properties must win so
+// the placeholder stripper does not mistake a declared `reason` for its synthetic one.
+test("a tuple object variant with properties keeps a declared reason through the placeholder stripper", () => {
+  const parameters = {
+    type: "object",
+    properties: {
+      pairs: {
+        type: "array",
+        prefixItems: [
+          { type: "object" },
+          { type: "object", properties: { reason: { type: "string" } } },
+        ],
+      },
+    },
+  };
+  const tools = [{ type: "function", function: { name: "tuple_reason", parameters } }];
+  const args = { pairs: [{}, { reason: "declared" }] };
+  assert.deepEqual(stripGeminiPlaceholderArgs("tuple_reason", args, tools), args);
 });
 
 // Only the Gemini cleaner derives `items`: nothing on the Codex path removes `prefixItems` later.
@@ -88,12 +119,47 @@ test("a deep nested prefixItems chain keeps a bounded node count", () => {
   assert.equal(node.type, "integer");
 });
 
+// A tuple element that reaches the next tuple through `items` used to share that child with
+// the node's retained `prefixItems`, so a cleaner pass without a visited set visited it 2^depth
+// times. The derived graph must keep one path per child.
+test("an alternating nested prefixItems chain keeps one path per child", () => {
+  const depth = 21;
+  let leaf: Record<string, unknown> = { type: "integer" };
+  for (let i = 0; i < depth; i += 1) {
+    leaf = { type: "array", prefixItems: [{ type: "array", items: leaf }] };
+  }
+  const derived = coerceSchemaValueShapes(leaf, { derivePrefixItems: true });
+  const paths = countPaths(derived);
+  assert.ok(paths < depth * 20, `derived schema expands to ${paths} paths`);
+});
+
 test("a response schema keeps a null enum member as nullable", () => {
   const out = clean({ enum: ["a", null] }, { preserveNullable: true }) as Schema & {
     nullable?: boolean;
   };
   assert.equal(out.nullable, true);
   assert.deepEqual(out.enum, ["a"]);
+});
+
+// An explicit non-null type excludes null, so a null enum member must not make the
+// response schema nullable and widen it.
+test("a response schema with an explicit string type does not gain nullability from a null enum", () => {
+  const out = clean({ type: "string", enum: ["a", null] }, { preserveNullable: true }) as Schema & {
+    nullable?: boolean;
+  };
+  assert.equal(out.type, "string");
+  assert.deepEqual(out.enum, ["a"]);
+  assert.equal(out.nullable, undefined);
+});
+
+test("a response schema whose type union includes null still keeps nullability", () => {
+  const out = clean(
+    { type: ["string", "null"], enum: ["a", null] },
+    { preserveNullable: true }
+  ) as Schema & { nullable?: boolean };
+  assert.equal(out.type, "string");
+  assert.deepEqual(out.enum, ["a"]);
+  assert.equal(out.nullable, true);
 });
 
 test("guard: a tool parameter enum with null gains no nullable flag", () => {

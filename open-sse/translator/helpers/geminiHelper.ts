@@ -1052,12 +1052,18 @@ function preserveNullable(obj: unknown): void {
 /**
  * Response schemas only: a JSON null inside `enum` (`["a", null]`) is the same "nothing is a
  * legal answer" signal as a null union branch. Record it as `nullable: true` before
- * convertEnumValuesToStrings drops the null.
+ * convertEnumValuesToStrings drops the null, but only when the type does not explicitly exclude
+ * null (an explicit `type: "string"` must stay non-nullable).
  */
 function markNullableEnums(obj: unknown): void {
   if (!obj || typeof obj !== "object") return;
   const record = obj as JsonRecord;
-  if (Array.isArray(record.enum) && record.enum.includes(null)) record.nullable = true;
+  const type = record.type;
+  const typeAllowsNull =
+    type === undefined || type === "null" || (Array.isArray(type) && type.includes("null"));
+  if (Array.isArray(record.enum) && record.enum.includes(null) && typeAllowsNull) {
+    record.nullable = true;
+  }
   for (const value of Object.values(record)) {
     if (value && typeof value === "object") markNullableEnums(value);
   }

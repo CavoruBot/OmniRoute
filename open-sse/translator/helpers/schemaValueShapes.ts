@@ -97,6 +97,15 @@ function isPlainObject(value: unknown): value is JsonRecord {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
+// A variant that declares properties carries more information than an empty object
+// with the same score: keeping the empty one loses the client's property map (and
+// later placeholder injection can strip a real property from the derived items).
+function hasDeclaredProperties(variant: JsonRecord): boolean {
+  const properties = variant.properties;
+  if (Array.isArray(properties)) return properties.length > 0;
+  return isPlainObject(properties) && Object.keys(properties).length > 0;
+}
+
 // A bare type name used where a Schema is expected means "any value of this type".
 function schemaFromTypeName(value: string, options: ShapeOptions): JsonRecord {
   const hint = value.trim();
@@ -114,7 +123,10 @@ function selectMostInformative(variants: JsonRecord[]): JsonRecord {
     if (variant.type === "object" || variant.properties) score = 3;
     else if (variant.type === "array" || variant.items) score = 2;
     else if (variant.type && variant.type !== "null") score = 1;
-    if (score > bestScore) {
+    if (
+      score > bestScore ||
+      (score === bestScore && !hasDeclaredProperties(best) && hasDeclaredProperties(variant))
+    ) {
       bestScore = score;
       best = variant;
     }
@@ -218,8 +230,8 @@ function coerceSchemaNode(node: JsonRecord, options: ShapeOptions): JsonRecord {
   // so for that caller a node without `items` takes the most informative element schema as
   // `items` and keeps its element type. The Gemini cleaner strips the keyword afterwards. Pick
   // from the already-coerced entries (coercing them again through `items` doubled the work per
-  // level), and drop the element's own `prefixItems` from the copy: its derived `items` already
-  // carries the element type, and keeping both would double the tree at every nested tuple level.
+  // level), and drop `prefixItems` from the returned node: keeping it would leave a second path
+  // to the same child, so every later cleaner pass would walk that subtree twice per level.
   if (
     options.derivePrefixItems &&
     result.items === undefined &&
@@ -229,7 +241,9 @@ function coerceSchemaNode(node: JsonRecord, options: ShapeOptions): JsonRecord {
     if (variants.length > 0) {
       const element = { ...selectMostInformative(variants) };
       delete element.prefixItems;
-      return { ...result, items: element };
+      const derived: JsonRecord = { ...result, items: element };
+      delete derived.prefixItems;
+      return derived;
     }
   }
   return result;
