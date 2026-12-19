@@ -128,9 +128,27 @@ test("echoing the model into the answer does not change the cached copy", async 
   const response = chatResponse("hi", "upstream-model");
   store(body, response);
   echoModelInObject(response, "alias-requested-by-caller-A");
+  const { resolveSemanticCacheConfig } =
+    await import("../../open-sse/config/semanticCacheConfig.ts");
+  const signature = sem.generateSignature(
+    "gpt-4o",
+    body.messages,
+    body.temperature,
+    undefined,
+    "k1",
+    sem.outputContractOf(body),
+    { provider: "openai", cacheByProvider: resolveSemanticCacheConfig().cacheByProvider }
+  );
+  const stored = sem.getCachedResponseEntry(signature);
+  assert.equal(
+    (stored!.response as { model: string }).model,
+    "upstream-model",
+    "the stored copy keeps the upstream model the caller never edited"
+  );
+  // The JSON hit applies the response-model rewrite, not the caller's post-store alias.
   const hit = await lookup(body);
   const served = (await hit!.response.json()) as { model: string };
-  assert.equal(served.model, "upstream-model");
+  assert.equal(served.model, "gpt-4o");
 });
 
 test("echoing the model into the answer does not change the manager's cached copy", async () => {
@@ -298,11 +316,13 @@ test("a cache HIT echoes each caller's model on a private replay copy", async ()
   const servedB = (await forB.response.json()) as { model: string };
   assert.equal(servedB.model, "alias-requested-by-caller-B");
 
-  // The stored answer is unchanged: a request without the echo still sees the upstream model.
+  // Without an alias echo the hit body aligns with the response model (the header) rather
+  // than the stored upstream model.
   const plain = await lookup(body);
   assert.ok(plain, "expected a hit");
   const served = (await plain.response.json()) as { model: string };
-  assert.equal(served.model, "upstream-model");
+  assert.equal(served.model, "gpt-4o");
+  assert.equal(served.model, plain.response.headers.get("X-OmniRoute-Model"));
 });
 
 test("a streaming cache HIT echoes the requested model in every data line", async () => {

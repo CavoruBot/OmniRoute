@@ -37,17 +37,20 @@ function canReplayCachedResponse(
 }
 
 /**
- * Echo the caller's requested model name onto a private copy of the cached answer. The cached
- * entry is shared across callers (memory tier, manager), so it must not be edited in place; a
- * value that cannot be cloned is served as stored rather than edited.
+ * Private copy of the cached answer with the same model rewrite a live JSON response gets in
+ * nonStreamingResponse: align `model` with the response model advertised in X-OmniRoute-Model,
+ * then echo the caller's requested alias. The cached entry is shared across callers (memory
+ * tier, manager), so it must not be edited in place; a value that cannot be cloned is served
+ * as stored rather than edited.
  */
-function echoCachedAnswer(
+function rewriteCachedAnswer(
   cached: Record<string, unknown>,
+  model: string,
   echoModel: string | null | undefined
 ): Record<string, unknown> {
-  if (!echoModel) return cached;
   try {
     const replay = structuredClone(cached);
+    echoModelInObject(replay, model);
     echoModelInObject(replay, echoModel);
     return replay;
   } catch {
@@ -55,7 +58,7 @@ function echoCachedAnswer(
   }
 }
 
-/** Echo the caller's model name into each synthesized SSE data line. */
+/** Echo the caller's requested alias into each synthesized SSE data line. */
 function echoCachedSse(sse: string, echoModel: string | null | undefined): string {
   if (!sse || !echoModel) return sse;
   return sse
@@ -295,9 +298,9 @@ export async function checkSemanticCache({
         costUsd: 0,
         costSavedUsd: cachedCost,
       });
-      // A cache HIT returns before the response-model echo, so echo the CURRENT caller's
-      // model into a private replay value (never into the stored entry).
-      const replay = echoCachedAnswer(cached, echoModel);
+      // A cache HIT returns before the response-model rewrite, so apply the current
+      // request's rewrite to a private replay value (never to the stored entry).
+      const replay = rewriteCachedAnswer(cached, model, echoModel);
       const replaySse = echoCachedSse(cachedSse, echoModel);
       return {
         success: true,
