@@ -27,7 +27,10 @@ test("#23329: standalone send_message_to_thread handoff without call_id is prese
     },
   ]);
 
-  assert.equal(messages.some((m) => m.role === "tool"), false);
+  assert.equal(
+    messages.some((m) => m.role === "tool"),
+    false
+  );
   const handoffMsg = messages.find(
     (m) =>
       m.role === "user" &&
@@ -57,7 +60,12 @@ test("#23329: arbitrary empty-call_id function_call_output without a matching ca
 test("#23329: paired send_message_to_thread with valid call_id stays a normal tool message", () => {
   const messages = translate([
     { type: "message", role: "user", content: [{ type: "input_text", text: "go" }] },
-    { type: "function_call", call_id: "call_handoff_1", name: "send_message_to_thread", arguments: "{}" },
+    {
+      type: "function_call",
+      call_id: "call_handoff_1",
+      name: "send_message_to_thread",
+      arguments: "{}",
+    },
     {
       type: "function_call_output",
       name: "send_message_to_thread",
@@ -72,4 +80,45 @@ test("#23329: paired send_message_to_thread with valid call_id stays a normal to
     tool_call_id: "call_handoff_1",
     content: "delivered",
   });
+});
+
+test("#23329: standalone handoff without output is dropped instead of throwing", () => {
+  const messages = translate([
+    { type: "message", role: "user", content: [{ type: "input_text", text: "Reply BLUE" }] },
+    { type: "function_call_output", name: "send_message_to_thread", call_id: "" },
+  ]);
+
+  assert.equal(messages.length, 1);
+  assert.equal(messages[0].role, "user");
+  assert.equal(JSON.stringify(messages).includes("send_message_to_thread"), false);
+});
+
+test("#23329: a blank-id handoff still pairs with an unrelated pending call (pre-existing claim order)", () => {
+  const messages = translate([
+    { type: "message", role: "user", content: [{ type: "input_text", text: "go" }] },
+    { type: "function_call", call_id: "call_other", name: "lookup", arguments: "{}" },
+    {
+      type: "function_call_output",
+      name: "send_message_to_thread",
+      call_id: "",
+      output: "handoff text",
+    },
+  ]);
+
+  // #2893 pairing claims the oldest pending call for a blank call_id before the #23329
+  // handoff branch runs, so this stays that call's tool result rather than labelled user
+  // context. Pinned here so the pre-existing intent is explicit and not mistaken for a
+  // regression of this fix.
+  assert.deepEqual(
+    messages.map((m) => [m.role, m.tool_call_id ?? null, m.content]),
+    [
+      ["user", null, [{ type: "text", text: "go" }]],
+      ["assistant", null, null],
+      ["tool", "call_other", "handoff text"],
+    ]
+  );
+  assert.equal(
+    messages.some((m) => m.role === "user" && String(m.content).includes("[Cross-thread handoff")),
+    false
+  );
 });

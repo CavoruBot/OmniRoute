@@ -599,7 +599,14 @@ export function openaiResponsesToOpenAIRequest(
       const toolCallId = claimToolCallId(item.call_id);
       const outputText = toolOutputContentToString(item.output);
       const itemName = toString(item.name).trim();
-      if (!toolCallId.trim() && itemName === "send_message_to_thread" && outputText.trim()) {
+      // `toolOutputContentToString` returns `undefined` for a missing `output`
+      // (`JSON.stringify(undefined)`), so keep the guard null-safe: an output-less item
+      // falls through to the #2893 orphan filter and is dropped, as before #23329.
+      if (
+        !toolCallId.trim() &&
+        itemName === "send_message_to_thread" &&
+        (outputText ?? "").trim()
+      ) {
         // #23329: Codex Desktop Dot records cross-thread handoffs as a standalone
         // `function_call_output` named `send_message_to_thread` with no `call_id` and no
         // matching `function_call`. Preserve this recognized handoff as labelled user context
