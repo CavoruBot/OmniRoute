@@ -89,3 +89,30 @@ test("prefixed invoke bodies split across chunks are buffered", () => {
   assert.deepEqual(result.toolCalls[0].args, { x: "v" });
   assert.equal(state._xmlInvokeBuffer, "");
 });
+
+test("an invoke opener split across chunks is buffered, not emitted", () => {
+  for (const [opener, body] of [
+    [
+      '<atem:invoke name="read"',
+      '><atem:parameter name="path">/tmp/x</atem:parameter></atem:invoke>',
+    ],
+    ['<invoke name="read"', '><parameter name="path">/tmp/x</parameter></invoke>'],
+    [
+      "<atem:invoke",
+      ' name="read"><atem:parameter name="path">/tmp/x</atem:parameter></atem:invoke>',
+    ],
+  ]) {
+    const state: { _xmlInvokeBuffer?: string } = {};
+    const first = extractXmlInvokeBlocks("prefix" + opener, state);
+    assert.equal(first.cleaned, "prefix");
+    assert.deepEqual(first.toolCalls, []);
+    assert.equal(state._xmlInvokeBuffer, opener);
+    const result = extractXmlInvokeBlocks(body + "tail", state);
+    assert.equal(result.cleaned, "tail");
+    assert.deepEqual(
+      result.toolCalls.map(({ name, args }) => ({ name, args })),
+      [{ name: "read", args: { path: "/tmp/x" } }]
+    );
+    assert.equal(state._xmlInvokeBuffer, "");
+  }
+});

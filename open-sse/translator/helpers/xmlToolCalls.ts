@@ -30,6 +30,26 @@ function findEarliestCandidate(text: string): ToolCallCandidate | null {
   return earliest;
 }
 
+const INVOKE_OPENER_KEYWORDS = ["invoke", "atem:invoke", "antml:invoke", "minimax:invoke"] as const;
+const PARTIAL_INVOKE_NAME =
+  /^(?:\s+|\s+n|\s+na|\s+nam|\s+name|\s+name=|\s+name="[^"]*"?|\s+name="[^"]*"\s*)$/;
+
+/** Index of a trailing partial `<invoke ...` opener that can still complete on the next chunk. */
+function findIncompleteInvokeOpener(text: string): number | null {
+  const lastClose = text.lastIndexOf(">");
+  const start = text.indexOf("<", lastClose + 1);
+  if (start === -1) return null;
+  const partial = text.slice(start);
+  const afterBracket = partial.slice(1);
+  for (const keyword of INVOKE_OPENER_KEYWORDS) {
+    if (keyword.startsWith(afterBracket)) return start;
+    if (!partial.startsWith(`<${keyword}`)) continue;
+    const rest = partial.slice(keyword.length + 1);
+    if (rest === "" || PARTIAL_INVOKE_NAME.test(rest)) return start;
+  }
+  return null;
+}
+
 function parseInvokeBlock(
   rest: string,
   startMatch: RegExpMatchArray,
@@ -139,6 +159,12 @@ export function extractXmlInvokeBlocks(
   while (remaining.length > 0) {
     const first = findEarliestCandidate(remaining);
     if (!first) {
+      const incompleteOpener = findIncompleteInvokeOpener(remaining);
+      if (incompleteOpener !== null) {
+        cleaned += remaining.slice(0, incompleteOpener);
+        state._xmlInvokeBuffer = remaining.slice(incompleteOpener);
+        break;
+      }
       cleaned += remaining;
       break;
     }
