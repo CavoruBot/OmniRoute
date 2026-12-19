@@ -45,40 +45,42 @@ export const RENAMED_MIGRATION_COMPATIBILITY = [
   // #18551 builds ran the lifetime token credit migration as 218, 228, 232, 233, 234 and
   // then 237; all six slots are canonical base migrations now. Move those rows to the
   // timestamped file so the canonical migrations run and the table is not rebuilt again.
+  // The file is dated after 20261129160131_api_key_token_limit_metrics so its rebuild keeps
+  // the metric column, the metric-aware constraints and the five-column unique key.
   {
     fromVersion: "218",
     fromName: "token_limits_lifetime_credit",
-    toVersion: "20261115225320",
+    toVersion: "20261219180000",
     toName: "token_limits_lifetime_credit",
   },
   {
     fromVersion: "228",
     fromName: "token_limits_lifetime_credit",
-    toVersion: "20261115225320",
+    toVersion: "20261219180000",
     toName: "token_limits_lifetime_credit",
   },
   {
     fromVersion: "232",
     fromName: "token_limits_lifetime_credit",
-    toVersion: "20261115225320",
+    toVersion: "20261219180000",
     toName: "token_limits_lifetime_credit",
   },
   {
     fromVersion: "233",
     fromName: "token_limits_lifetime_credit",
-    toVersion: "20261115225320",
+    toVersion: "20261219180000",
     toName: "token_limits_lifetime_credit",
   },
   {
     fromVersion: "234",
     fromName: "token_limits_lifetime_credit",
-    toVersion: "20261115225320",
+    toVersion: "20261219180000",
     toName: "token_limits_lifetime_credit",
   },
   {
     fromVersion: "237",
     fromName: "token_limits_lifetime_credit",
-    toVersion: "20261115225320",
+    toVersion: "20261219180000",
     toName: "token_limits_lifetime_credit",
   },
   {

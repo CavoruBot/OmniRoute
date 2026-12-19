@@ -17,8 +17,10 @@ const route = await import("../../src/app/api/usage/token-limits/route.ts");
 
 const NOW = Date.UTC(2026, 0, 15, 12, 0, 0);
 
-test("token_limits_lifetime_credit migration preserves counters and reset logs with foreign keys enabled and is repeatable", async () => {
+test("token_limits_lifetime_credit migration keeps the metric schema, preserves counters and reset logs with foreign keys enabled and is repeatable", async () => {
   const { default: Database } = await import("better-sqlite3");
+  const { stripExistingAddColumns } =
+    await import("../../src/lib/db/migrationRunner/schemaState.ts");
   const dir = path.join(process.cwd(), "src/lib/db/migrations");
   const db = new Database(":memory:");
   try {
@@ -31,6 +33,31 @@ test("token_limits_lifetime_credit migration preserves counters and reset logs w
     ]) {
       db.exec(fs.readFileSync(path.join(dir, file), "utf8"));
     }
+    const migrationSql = fs.readFileSync(
+      path.join(dir, "20261219180000_token_limits_lifetime_credit.sql"),
+      "utf8"
+    );
+    // The file is dated after 20261129160131_api_key_token_limit_metrics and keeps its
+    // metric column, constraints and unique key. Its ADD COLUMN is a no-op where the metrics
+    // migration already ran: the runner retries a "duplicate column name" failure without the
+    // ADD COLUMN statements whose column exists (schemaState.stripExistingAddColumns), and
+    // this helper mirrors that replay so the repeatability check exercises the same path.
+    const run = (sql: string) => db.transaction(() => db.exec(sql))();
+    const migrate = () => {
+      try {
+        run(migrationSql);
+      } catch (error) {
+        if (!(error instanceof Error) || !error.message.includes("duplicate column name")) {
+          throw error;
+        }
+        const { sql } = stripExistingAddColumns(migrationSql, (table, column) =>
+          (db.prepare(`PRAGMA table_info(${table})`).all() as Array<{ name: string }>).some(
+            (info) => info.name === column
+          )
+        );
+        run(sql);
+      }
+    };
     db.prepare(
       `INSERT INTO api_key_token_limits
       (id, api_key_id, scope_type, scope_value, token_limit, reset_interval, enabled)
@@ -43,16 +70,21 @@ test("token_limits_lifetime_credit migration preserves counters and reset logs w
       "INSERT INTO api_key_token_limit_reset_logs (limit_id, prev_tokens, window_start) VALUES ('existing', 500, 'w0')"
     ).run();
     assert.equal(db.pragma("foreign_keys", { simple: true }), 1);
-    const migrate = db.transaction(() =>
-      db.exec(
-        fs.readFileSync(path.join(dir, "20261115225320_token_limits_lifetime_credit.sql"), "utf8")
-      )
-    );
     migrate();
     db.prepare(
       `INSERT INTO api_key_token_limits (id, api_key_id, scope_type, token_limit, reset_interval)
       VALUES ('fixed', 'key', 'global', 2000000, 'never')`
     ).run();
+    for (const [id, metric, tokenLimit] of [
+      ["input-metric", "input", 0],
+      ["output-metric", "output", 10],
+    ] as const) {
+      db.prepare(
+        `INSERT INTO api_key_token_limits
+        (id, api_key_id, scope_type, scope_value, metric, token_limit, reset_interval)
+        VALUES (?, 'key', 'provider', 'claude', ?, ?, 'daily')`
+      ).run(id, metric, tokenLimit);
+    }
     migrate();
     assert.deepEqual(db.prepare("SELECT tokens_used FROM api_key_token_counters").all(), [
       { tokens_used: 1500000 },
@@ -62,17 +94,33 @@ test("token_limits_lifetime_credit migration preserves counters and reset logs w
     ]);
     assert.deepEqual(
       db
-        .prepare("SELECT enabled, reset_interval FROM api_key_token_limits WHERE id = 'existing'")
+        .prepare(
+          "SELECT enabled, reset_interval, metric FROM api_key_token_limits WHERE id = 'existing'"
+        )
         .get(),
-      { enabled: 0, reset_interval: "monthly" }
+      { enabled: 0, reset_interval: "monthly", metric: "total" }
     );
-    assert.equal(
-      (
-        db.prepare("SELECT reset_interval FROM api_key_token_limits WHERE id = 'fixed'").get() as {
-          reset_interval: string;
-        }
-      ).reset_interval,
-      "never"
+    assert.deepEqual(
+      db
+        .prepare(
+          "SELECT id, metric, reset_interval FROM api_key_token_limits WHERE id IN ('fixed', 'input-metric', 'output-metric') ORDER BY id"
+        )
+        .all(),
+      [
+        { id: "fixed", metric: "total", reset_interval: "never" },
+        { id: "input-metric", metric: "input", reset_interval: "daily" },
+        { id: "output-metric", metric: "output", reset_interval: "daily" },
+      ]
+    );
+    assert.throws(
+      () =>
+        db
+          .prepare(
+            `INSERT INTO api_key_token_limits (id, api_key_id, scope_type, token_limit, reset_interval)
+            VALUES ('bad-total', 'key', 'global', 0, 'monthly')`
+          )
+          .run(),
+      /CHECK constraint failed/
     );
     assert.deepEqual(db.pragma("foreign_key_check"), []);
   } finally {

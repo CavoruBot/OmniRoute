@@ -117,7 +117,7 @@ describe("migrationRunner/constants — large-table integrity", () => {
       ["218", "228", "232", "233", "234", "237"].map((fromVersion) => ({
         fromVersion,
         fromName: "token_limits_lifetime_credit",
-        toVersion: "20261115225320",
+        toVersion: "20261219180000",
         toName: "token_limits_lifetime_credit",
       }))
     );
