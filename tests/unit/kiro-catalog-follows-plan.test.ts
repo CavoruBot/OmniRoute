@@ -10,11 +10,22 @@ import test from "node:test";
 import assert from "node:assert/strict";
 
 const { isAutoSyncEnabled } = await import("../../src/shared/services/modelSyncScheduler.ts");
-const { __resetReactiveModelSyncForTests, __setReactiveSyncFnForTests } =
-  await import("../../src/lib/providerModels/reactiveModelSync.ts");
+const {
+  __resetReactiveModelSyncForTests,
+  __setReactiveSyncFnForTests,
+  maybeTriggerReactiveModelSync,
+} = await import("../../src/lib/providerModels/reactiveModelSync.ts");
 const { resyncKiroCatalogOnPlanChange } =
   await import("../../src/lib/usage/providerLimits/kiroPlanResync.ts");
 const { resyncCatalogOnInvalidModel } = await import("../../open-sse/executors/kiro.ts");
+
+/**
+ * The app layer (credential selection) stamps this trigger on the selected connection, so the
+ * engine never imports `src/` (boundary ratchet).
+ */
+function kiroCredentials(connectionId: string) {
+  return { connectionId, requestModelCatalogResync: maybeTriggerReactiveModelSync };
+}
 
 function countingSync() {
   const calls: Array<{ connectionId: string; provider: string }> = [];
@@ -60,7 +71,7 @@ test("a 400 Invalid model ID from Kiro reads that account's catalog again", asyn
     JSON.stringify({ message: "Invalid model ID. Please select a different model to continue." }),
     { status: 400 }
   );
-  assert.equal(await resyncCatalogOnInvalidModel(response, "conn-3"), true);
+  assert.equal(await resyncCatalogOnInvalidModel(response, kiroCredentials("conn-3")), true);
   await flush();
   assert.deepEqual(calls, [{ connectionId: "conn-3", provider: "kiro" }]);
   // the caller still gets the whole body
@@ -73,10 +84,17 @@ test("other Kiro errors do not sync", async () => {
     status: 400,
   });
   const credits = new Response(JSON.stringify({ message: "Invalid model ID" }), { status: 402 });
-  assert.equal(await resyncCatalogOnInvalidModel(other400, "conn-4"), false);
-  assert.equal(await resyncCatalogOnInvalidModel(credits, "conn-4"), false);
+  assert.equal(await resyncCatalogOnInvalidModel(other400, kiroCredentials("conn-4")), false);
+  assert.equal(await resyncCatalogOnInvalidModel(credits, kiroCredentials("conn-4")), false);
   assert.equal(
     await resyncCatalogOnInvalidModel(new Response("Invalid model ID", { status: 400 }), undefined),
+    false
+  );
+  // Credentials without the app-supplied trigger (another entry point) degrade to a no-op.
+  assert.equal(
+    await resyncCatalogOnInvalidModel(new Response("Invalid model ID", { status: 400 }), {
+      connectionId: "conn-4",
+    }),
     false
   );
   await flush();

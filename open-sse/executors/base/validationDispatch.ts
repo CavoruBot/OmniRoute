@@ -16,6 +16,12 @@ export type ProviderCredentials = {
   rateLimitMaxConcurrent?: number | null;
   providerSpecificData?: Record<string, unknown>;
   requestEndpointPath?: string;
+  /**
+   * App-supplied reactive catalog refresh (provider, connectionId). Set by credential selection
+   * for providers whose plan change can stale the synced catalog (Kiro), so the executor can
+   * request a resync without importing `src/`.
+   */
+  requestModelCatalogResync?: (provider: string, connectionId: string) => boolean;
 };
 
 /** Trusted request-local observer, supplied only by strict model validation. */

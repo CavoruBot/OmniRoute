@@ -271,6 +271,8 @@ export type FetchKiroModelsOptions = {
   providerSpecificData?: unknown;
   /** Injectable fetch (defaults to global fetch). */
   fetchImpl?: typeof fetch;
+  /** Skip the short-lived in-process catalog cache (explicit refresh / reactive resync). */
+  bypassCache?: boolean;
   /** Static catalog to fall back to when live discovery is unavailable. */
   fallbackModels?: Array<{ id: string; name?: string }>;
 };
@@ -331,6 +333,13 @@ function cacheKey(
   const authMethod = toNonEmptyString(psd.authMethod) || "unknown";
   const egress = toNonEmptyString(egressKey) || "";
   return opaqueTokenFingerprint(`kiro:${authMethod}:${seed}:${egress}`);
+}
+
+/** The cached catalog for `key`, unless the caller asked for a live read. */
+function readCachedCatalog(key: string, bypassCache: boolean): KiroModel[] | null {
+  if (bypassCache) return null;
+  const cached = catalogCache.get(key);
+  return cached && cached.expiresAt > Date.now() ? cached.models : null;
 }
 
 /** The models of one catalog page (`models`, or the older `availableModels`). */
@@ -406,6 +415,7 @@ export async function fetchKiroAvailableModels(
     egressKey,
     providerSpecificData,
     fetchImpl = fetch,
+    bypassCache = false,
     fallbackModels,
   } = options;
 
@@ -415,9 +425,11 @@ export async function fetchKiroAvailableModels(
   }
 
   const key = cacheKey(token, providerSpecificData, connectionId, egressKey);
-  const cached = catalogCache.get(key);
-  if (cached && cached.expiresAt > Date.now()) {
-    return { models: cached.models, source: "api" };
+  // The cache key does not include the account plan, so a refresh MUST bypass it: a plan change
+  // (Pro -> Free) within the cache TTL would otherwise replay the old plan's catalog.
+  const cachedModels = readCachedCatalog(key, bypassCache);
+  if (cachedModels) {
+    return { models: cachedModels, source: "api" };
   }
 
   const psd = asRecord(providerSpecificData);

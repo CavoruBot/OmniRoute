@@ -117,6 +117,34 @@ test("fetchKiroAvailableModels carries upstream prompt-caching metadata to model
   }
 });
 
+test("fetchKiroAvailableModels serves the cached catalog unless bypassCache is set", async () => {
+  let calls = 0;
+  const fetchImpl = (async () => {
+    calls += 1;
+    return jsonResponse({
+      models: [{ modelId: calls === 1 ? "claude-sonnet-4.5" : "claude-opus-5" }],
+    });
+  }) as unknown as typeof fetch;
+  const options = {
+    accessToken: "tok",
+    connectionId: "conn-cache",
+    providerSpecificData: {},
+    fetchImpl,
+    fallbackModels: FALLBACK,
+  };
+
+  const first = await fetchKiroAvailableModels(options);
+  const cached = await fetchKiroAvailableModels(options);
+  const refreshed = await fetchKiroAvailableModels({ ...options, bypassCache: true });
+
+  assert.equal(calls, 2);
+  assert.deepEqual(
+    cached.models.map((m) => m.upstreamModelId),
+    first.models.map((m) => m.upstreamModelId)
+  );
+  assert.ok(refreshed.models.some((m) => m.upstreamModelId === "claude-opus-5"));
+});
+
 test("fetchKiroAvailableModels does not invent a context window when tokenLimits is missing", async () => {
   // A stamped 200k default would reach syncedAvailableModels as inputTokenLimit and get
   // pinned as an auto:discovery override over the registry / models.dev window

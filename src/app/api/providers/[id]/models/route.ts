@@ -2135,6 +2135,9 @@ export async function GET(
       const discovery = await fetchKiroAvailableModels({
         accessToken,
         connectionId,
+        // A refresh (explicit or from the sync/reactive path) must read the live catalog: the
+        // in-process cache does not key on the account plan.
+        bypassCache: refresh,
         // One cached catalog per egress: toggling the proxy must not serve the other list.
         egressKey: JSON.stringify(kiroProxy.proxy ?? null),
         providerSpecificData: connection.providerSpecificData,

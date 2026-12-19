@@ -422,21 +422,37 @@ const KIRO_INVALID_MODEL_MESSAGE = "Invalid model ID";
  * that went back to Free keeps the paid models in its synced catalog). Read the catalog of that
  * account again so routing stops sending it the model. Fire-and-forget, deduplicated and cooled
  * down per connection by the reactive sync; reads a clone so the caller keeps the body.
+ *
+ * The app layer supplies the reactive-sync trigger on the selected connection's credentials:
+ * the engine (`open-sse/`) must not import from `src/` (boundary ratchet).
  */
 export async function resyncCatalogOnInvalidModel(
   response: Response,
-  connectionId: unknown
+  credentials: ProviderCredentials | null | undefined
 ): Promise<boolean> {
+  const connectionId = credentials?.connectionId;
   if (response.status !== 400 || typeof connectionId !== "string" || !connectionId) return false;
   try {
     const text = await readResponseTextWithinCap(response.clone());
     if (!text.includes(KIRO_INVALID_MODEL_MESSAGE)) return false;
-    const { maybeTriggerReactiveModelSync } =
-      await import("@/lib/providerModels/reactiveModelSync.ts");
-    return maybeTriggerReactiveModelSync("kiro", connectionId);
+    return credentials?.requestModelCatalogResync?.("kiro", connectionId) ?? false;
   } catch {
     return false;
   }
+}
+
+/**
+ * Failed-response handling: log the version-gate hint (awaited, as before) and start the
+ * fire-and-forget catalog resync for a 400 Invalid model ID.
+ */
+async function handleKiroErrorResponse(
+  response: Response,
+  credentials: ProviderCredentials,
+  userAgent: unknown,
+  log?: ExecutorLog | null
+): Promise<void> {
+  await warnOnKiroVersionGate(response, userAgent, log);
+  void resyncCatalogOnInvalidModel(response, credentials);
 }
 
 /**
@@ -589,8 +605,7 @@ export class KiroExecutor extends BaseExecutor {
     const { res: response, target: url } = await send(transformedBody, signal);
 
     if (!response.ok) {
-      await warnOnKiroVersionGate(response, headers["User-Agent"], log);
-      void resyncCatalogOnInvalidModel(response, credentials?.connectionId);
+      await handleKiroErrorResponse(response, credentials, headers["User-Agent"], log);
       return { response, url, headers, transformedBody };
     }
 

@@ -4,6 +4,7 @@ import {
 } from "./credentialSelectionOptions";
 import { mayWriteCodexConnection, readCodexQuotaOwner } from "@/lib/db/codexConnectionFences";
 import { isConnectionUnavailableToAuxiliaryActivity } from "@/lib/exclusiveLeaseIsolation";
+import { maybeTriggerReactiveModelSync } from "@/lib/providerModels/reactiveModelSync";
 import {
   recheckCodexQuotaRecovery,
   refreshCodexQuotaForRecovery,
@@ -1082,6 +1083,11 @@ async function materializeConnection(
     rateLimitedUntil: connection.rateLimitedUntil,
     ...buildConnectionConcurrencyFields(connection),
     ...options.modelAvailability?.stampCredentials(connection),
+    // Kiro's synced catalog follows the account plan; the executor asks for a re-read on a
+    // 400 "Invalid model ID" through this app-supplied trigger (the engine must not import src/).
+    ...(connection.provider === "kiro"
+      ? { requestModelCatalogResync: maybeTriggerReactiveModelSync }
+      : {}),
     quotaWindowThresholds: connection.quotaWindowThresholds ?? null,
     ...(releaseOAuthSession ? { releaseOAuthSession } : {}),
     ...buildAntigravityRoutingFields(extra.routingLease, connection.id, extra.requestedModel),
