@@ -142,6 +142,27 @@ export function extractPromptImages(body: unknown): CodexImageUserInput[] {
     .filter((image): image is CodexImageUserInput => image !== null);
 }
 
+/**
+ * Inline audio has no app-server user-input shape: `CodexUserInput` is text or image,
+ * so an audio-bearing body would start a turn from the text only and silently drop the
+ * recording. Callers must refuse it instead of answering as if the audio was heard.
+ * Matches the audio carriers the repository's media helpers recognize.
+ */
+function isAudioPart(part: unknown): boolean {
+  const rec = asRecord(part);
+  if (!rec) return false;
+  if (rec.type === "input_audio" || rec.type === "audio" || rec.type === "audio_url") return true;
+  const source = asRecord(rec.source);
+  return typeof source?.media_type === "string" && source.media_type.startsWith("audio/");
+}
+
+function hasInlineAudio(body: unknown): boolean {
+  const input = asRecord(body)?.input;
+  if (input == null || typeof input === "string") return false;
+  const items = Array.isArray(input) ? input : [input];
+  return items.flatMap(contentParts).some(isAudioPart);
+}
+
 /** Optional reasoning effort carried on the Responses body (`reasoning.effort` or `reasoning_effort`). */
 function extractEffort(body: unknown): string | undefined {
   if (!body || typeof body !== "object") return undefined;
@@ -417,6 +438,16 @@ export class CodexAppServerExecutor extends BaseExecutor {
         503,
         "Codex app-server transport is not configured (missing url or token)",
         "codex_app_server_unconfigured"
+      );
+    }
+    // A live Codex catalog can advertise inline audio while this connection opts into
+    // the app-server transport, which has no audio user-input shape. Refuse the turn
+    // rather than returning a completion that ignored the recording (#23656).
+    if (hasInlineAudio(input.body)) {
+      return errorResponse(
+        400,
+        "The Codex app-server transport cannot carry inline audio input; send audio through a connection using the HTTP Responses transport.",
+        "codex_app_server_audio_unsupported"
       );
     }
     // Turn policy (hardened after the #11205 security review): approvalPolicy
