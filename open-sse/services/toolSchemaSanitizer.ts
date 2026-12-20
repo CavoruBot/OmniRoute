@@ -263,6 +263,9 @@ export function flattenOpenAIToolRootAnyOf(tools: unknown): unknown {
 
 type JsonRecord = Record<string, unknown>;
 
+// Values under these keys are data, not sub-schemas: never traversed as schemas.
+const DATA_KEYS = new Set(["enum", "const", "default", "examples", "required"]);
+
 const SCHEMA_MAP_SLOTS = ["properties", "patternProperties", "$defs", "definitions"];
 const SCHEMA_SLOTS = [
   "anyOf",
@@ -344,8 +347,10 @@ const MAX_REF_EXPANSION_BYTES = 100_000;
 // A schema that runs out is returned unexpanded.
 const MAX_SCHEMA_NODES = 50_000;
 const MAX_REQUEST_NODES = 100_000;
-// Size bound: the bytes of the targets one schema may measure, refused ones included.
-const MAX_SCHEMA_MEASURED_BYTES = 200_000;
+// Size bound: the work (bytes plus enumerated object keys) of the targets one schema may measure,
+// refused ones included. Charging the keys makes a wide object consume the budget by its width,
+// so it cannot be enumerated again by every measurement that reaches it.
+const MAX_SCHEMA_MEASURED_WORK = 200_000;
 const OUT_OF_NODES = Symbol("schema node budget");
 const DEFINITION_POINTER = /^#\/(\$defs|definitions)\/([^/]+)/;
 
@@ -367,12 +372,36 @@ function resolveLocalPointer(root: JsonRecord, ref: string): unknown {
 }
 
 function collectLocalRefs(node: unknown, into: string[] = []): string[] {
-  if (Array.isArray(node)) node.forEach((n) => collectLocalRefs(n, into));
-  else if (isPlainObject(node)) {
-    if (typeof node.$ref === "string") into.push(node.$ref);
-    Object.values(node).forEach((v) => collectLocalRefs(v, into));
+  // Iterative: a schema deep enough to overflow a recursive walk must not throw here, because the
+  // definitions this keeps are what the remaining `$ref`s point at.
+  const pending: unknown[] = [node];
+  while (pending.length > 0) {
+    const current = pending.pop();
+    if (Array.isArray(current)) {
+      for (const item of current) pending.push(item);
+    } else if (isPlainObject(current)) {
+      if (typeof current.$ref === "string") into.push(current.$ref);
+      for (const value of Object.values(current)) pending.push(value);
+    }
   }
   return into;
+}
+
+/** Whether any object in the value carries a string `$ref`; iterative, so a deep schema cannot throw. */
+function hasLocalRef(root: unknown): boolean {
+  const pending: unknown[] = [root];
+  while (pending.length > 0) {
+    const current = pending.pop();
+    if (Array.isArray(current)) {
+      for (const item of current) pending.push(item);
+    } else if (isPlainObject(current)) {
+      if (typeof current.$ref === "string") return true;
+      for (const [key, value] of Object.entries(current)) {
+        if (!DATA_KEYS.has(key)) pending.push(value);
+      }
+    }
+  }
+  return false;
 }
 
 /** The `$defs` / `definitions` entry a local reference names, or null when it names none. */
@@ -426,7 +455,7 @@ function withRefSiblings(target: JsonRecord, siblings: JsonRecord): JsonRecord {
   return out;
 }
 
-/** What `$ref` inlining did: nodes visited and bytes measured. A caller may pass one to read them. */
+/** What `$ref` inlining did: nodes visited and work measured (bytes plus enumerated object keys). */
 export interface RefWork {
   visited: number;
   measured: number;
@@ -435,39 +464,59 @@ export interface RefWork {
 interface RefSpend {
   /** Bytes of the expansions taken. */
   bytes: number;
-  /** Bytes counted while sizing targets, the refused ones too. */
+  /** Work counted while sizing targets, the refused ones too: bytes plus every key enumerated. */
   measured: number;
   /** Size of each target, by the object: any text that points at it costs one measurement. */
   costs: WeakMap<object, number>;
 }
 
-/** The bytes a node adds to its JSON text; its children go on `pending`, only while `room` lasts. */
-function sizeOfNode(node: unknown, pending: unknown[], room: number): number {
+/**
+ * The bytes a node adds to its JSON text; its children go on `pending`, only while `room` lasts.
+ * Every key of an object (or item of an array) is enumerated anyway, so the full count is charged
+ * to `spent.measured`; otherwise a wide object under a data key (`default`, `examples`, `const`)
+ * costs its width on every measurement that reaches it while the counter stays flat.
+ */
+function sizeOfNode(
+  node: unknown,
+  pending: unknown[],
+  room: number,
+  spent: RefSpend
+): number {
   if (typeof node !== "object" || node === null) {
     return typeof node === "string" ? node.length + 2 : String(node).length;
   }
   let size = 2;
   if (Array.isArray(node)) {
+    spent.measured += node.length;
     for (let i = 0; i < node.length && size <= room; i++, size++) pending.push(node[i]);
     return size;
   }
-  for (const key in node) {
-    if (size > room) break;
-    size += key.length + 4;
-    pending.push((node as JsonRecord)[key]);
+  // `Object.keys` enumerates every own key in one fast pass; the loop body then only walks the
+  // keys whose bytes still fit in `room`. Charging the full count keeps a wide object from being
+  // enumerated again by the next measurement that reaches it.
+  const names = Object.keys(node);
+  for (let i = 0; i < names.length && size <= room; i++) {
+    size += names[i].length + 4;
+    pending.push((node as JsonRecord)[names[i]]);
   }
+  spent.measured += names.length;
   return size;
 }
 
 /**
  * About the bytes of the JSON text of `value`. Counting stops once the size passes `limit`; the
- * result is then `limit + 1`, so the work is bounded by `limit`, not by the size of `value`.
+ * result is then `limit + 1`, so the work is bounded by `limit`, not by the size of `value`. The
+ * enumeration work of every visited object is charged to `spent.measured` as it is counted.
  */
-function sizeUpTo(value: unknown, limit: number): number {
+function sizeUpTo(value: unknown, limit: number, spent: RefSpend): number {
   let size = 0;
   const pending: unknown[] = [value];
-  while (pending.length > 0 && size <= limit) {
-    size += sizeOfNode(pending.pop(), pending, limit - size);
+  while (
+    pending.length > 0 &&
+    size <= limit &&
+    spent.measured <= MAX_SCHEMA_MEASURED_WORK
+  ) {
+    size += sizeOfNode(pending.pop(), pending, limit - size, spent);
   }
   return Math.min(size, limit + 1);
 }
@@ -485,10 +534,10 @@ function takeRefBudget(spent: RefSpend, target: JsonRecord, active: JsonRecord[]
   if (cost === undefined) {
     const room = Math.min(
       MAX_REF_EXPANSION_BYTES - spent.bytes,
-      MAX_SCHEMA_MEASURED_BYTES - spent.measured
+      MAX_SCHEMA_MEASURED_WORK - spent.measured
     );
     if (room <= 0) return false;
-    const size = sizeUpTo(target, room);
+    const size = sizeUpTo(target, room, spent);
     spent.measured += size;
     // Over the room: the room only shrinks, so this target is refused from now on.
     spent.costs.set(target, (cost = size > room ? Infinity : size));
@@ -507,13 +556,15 @@ function takeRefBudget(spent: RefSpend, target: JsonRecord, active: JsonRecord[]
  */
 function inlineLocalRefs(root: JsonRecord, budget: { nodes: number }, work: RefWork): JsonRecord {
   const limit = Math.min(MAX_SCHEMA_NODES, budget.nodes);
-  if (limit <= 0 || !JSON.stringify(root).includes('"$ref"')) return root;
-  const DATA_KEYS = new Set(["enum", "const", "default", "examples", "required"]);
+  if (limit <= 0 || !hasLocalRef(root)) return root;
   const spent: RefSpend = { bytes: 0, measured: 0, costs: new WeakMap() };
   let visited = 0;
-  const resolve = (node: unknown, active: JsonRecord[]): unknown => {
+  // A depth guard like `walkSchema`'s: past it the node is left as it came, so a schema deep
+  // enough to overflow the stack is not expanded instead of failing the request.
+  const resolve = (node: unknown, active: JsonRecord[], depth: number): unknown => {
     if (++visited > limit) throw OUT_OF_NODES;
-    if (Array.isArray(node)) return node.map((n) => resolve(n, active));
+    if (depth > MAX_RECURSION_DEPTH) return node;
+    if (Array.isArray(node)) return node.map((n) => resolve(n, active, depth + 1));
     if (!isPlainObject(node)) return node;
     if (typeof node.$ref === "string") {
       const { $ref: ref, ...siblings } = node as JsonRecord & { $ref: string };
@@ -522,14 +573,20 @@ function inlineLocalRefs(root: JsonRecord, budget: { nodes: number }, work: RefW
       const bare = { type: typeof target.type === "string" ? target.type : "object", ...siblings };
       if (ref === "#" || !DEFINITION_POINTER.test(ref)) return bare;
       if (!takeRefBudget(spent, target, active)) return bare;
-      return withRefSiblings(resolve(target, [...active, target]) as JsonRecord, siblings);
+      return withRefSiblings(
+        resolve(target, [...active, target], depth + 1) as JsonRecord,
+        siblings
+      );
     }
     return Object.fromEntries(
-      Object.entries(node).map(([k, v]) => [k, DATA_KEYS.has(k) ? v : resolve(v, active)])
+      Object.entries(node).map(([k, v]) => [
+        k,
+        DATA_KEYS.has(k) ? v : resolve(v, active, depth + 1),
+      ])
     );
   };
   try {
-    return keepReferencedDefinitions(resolve(root, []) as JsonRecord);
+    return keepReferencedDefinitions(resolve(root, [], 0) as JsonRecord);
   } catch (error) {
     if (error !== OUT_OF_NODES) throw error;
     return root;

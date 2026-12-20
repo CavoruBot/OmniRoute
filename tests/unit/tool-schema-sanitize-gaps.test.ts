@@ -566,9 +566,10 @@ test("Kimi Coding: many references to one huge definition measure it up to the c
   schema.$defs = { big: { type: "object", description: padding } };
   const work = newWork();
   const out = normalizeKimiToolSchemas([chatTool("t", schema)], work) as unknown[];
-  // The target is 1 MB; the count stops at the 100,000 bytes of room, and it is not repeated per reference.
+  // The target is 1 MB; the count stops at the 100,000 bytes of room, the two keys it enumerated
+  // are charged, and the sizing is not repeated per reference.
   assert.ok(work.measured > 0, "the counter saw the sizing");
-  assert.ok(work.measured <= 100_001, `${work.measured} bytes measured`);
+  assert.ok(work.measured <= 101_000, `${work.measured} work measured`);
   assert.ok(work.visited <= 5_010, `${work.visited} nodes visited`);
   const params = paramsOf(out[0]);
   assert.equal(hasRef(params), false);
@@ -819,4 +820,50 @@ test("Claude target: two different tools with one translated name are refused, n
       (error as { statusCode?: number }).statusCode === 400 &&
       /same name/.test((error as Error).message)
   );
+});
+
+// ── The size counter charges every key it enumerates ───────────────────────────────
+test("Kimi Coding: a wide object under a data key is charged to the size counter", () => {
+  // `default` is inserted last, so the measurement reaches the wide value before the description.
+  const schemaWithDefault = (defaultValue: Rec): Rec => ({
+    type: "object",
+    properties: { r: { $ref: "#/$defs/big" } },
+    $defs: {
+      big: { type: "object", description: "x".repeat(150_000), default: defaultValue },
+    },
+  });
+  const wide: Rec = {};
+  for (let i = 0; i < 50_000; i++) wide[`k${i}`] = i;
+  const wideWork = newWork();
+  normalizeKimiToolSchemas([chatTool("t", schemaWithDefault(wide))], wideWork);
+  const narrowWork = newWork();
+  normalizeKimiToolSchemas([chatTool("t", schemaWithDefault({ k: 0 }))], narrowWork);
+  // Both stop at the 100,000-byte room; only the wide case also pays for its 50,000 keys.
+  assert.ok(
+    wideWork.measured > narrowWork.measured + 40_000,
+    `wide ${wideWork.measured} vs narrow ${narrowWork.measured}`
+  );
+});
+
+// ── A schema deep enough to overflow a recursive walk is cut, not thrown ───────────
+test("Kimi Coding: a deep reference target is cut at the depth guard instead of overflowing the stack", () => {
+  const deepSchema = (levels: number): Rec => {
+    let deep: Rec = { type: "string" };
+    for (let i = 0; i < levels; i++) deep = { type: "object", properties: { p: deep } };
+    return {
+      type: "object",
+      properties: { r: { $ref: "#/$defs/deep" } },
+      $defs: { deep },
+    };
+  };
+  // 1,000 levels fit the expansion cap, so the target is expanded up to the depth guard; 20,000
+  // levels are refused by the size cap and must not overflow the initial reference scan.
+  for (const levels of [1_000, 20_000]) {
+    const out = normalizeKimiToolSchemas([chatTool("t", deepSchema(levels))]) as unknown[];
+    assert.equal(
+      (paramsOf(out[0]).properties as Rec).r.type,
+      "object",
+      `${levels} levels`
+    );
+  }
 });
