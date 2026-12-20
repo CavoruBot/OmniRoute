@@ -1,0 +1,1 @@
+- **fix(resilience):** an Anthropic 400 "You have reached your specified API usage limits" response that carries a regain-access date now cools the connection until that date instead of parking it as `credits_exhausted`, so the account recovers by itself and pinned combos move on ([#21440](https://github.com/cheaper-inference/OmniRoute/pull/21440) — thanks @VIOLETee0)

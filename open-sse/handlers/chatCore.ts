@@ -362,10 +362,16 @@ import { isKimiCapacityObservation, isKimiCoding } from "../services/kimiConcurr
 import { markBlocked as markAccountSemaphoreBlocked } from "../services/accountSemaphore.ts";
 import { isFreeQuotaExhausted403 } from "../services/accountFallback/creditExhaustionSignals.ts";
 import {
+  isAnthropicCreditProvider,
+  isAnthropicUsageLimitWithReset,
+} from "../services/accountFallback/anthropicAccountCredit.ts";
+import { parseIsoDateTimeResetMs } from "../services/quotaResetParsing.ts";
+import {
   getCanonicalLockProvider,
   hasPerModelQuota,
   lockModel,
   lockModelIfPerModelQuota,
+  MAX_PROVIDER_COOLDOWN_MS,
   recordCoreOwnedAntigravityQuotaState,
   shouldDeferAntigravityQuotaStateToCaller,
 } from "../services/accountFallback.ts";
@@ -3718,6 +3724,17 @@ async function handleChatCoreInner({
               `[provider] Node ${errorConnectionId} probe ${errorType} (${statusCode}) -- connection stays active`
             );
           } else {
+            // #21250/#21440: an Anthropic 400 whose usage limit advertises its regain-access
+            // date recovers by itself, so it must cool the connection until then instead of
+            // parking it as terminal credits_exhausted. Scoped to status 400 and the
+            // anthropic / anthropic-compatible-* provider forms; a 400 with no such date
+            // (credit balance too low) keeps the terminal credit path.
+            const recoverableUsageLimitResetMs =
+              statusCode === 400 &&
+              isAnthropicCreditProvider(provider) &&
+              isAnthropicUsageLimitWithReset(message)
+                ? parseIsoDateTimeResetMs(message, MAX_PROVIDER_COOLDOWN_MS, Date.now(), provider)
+                : null;
             let kimiRateLimitResetAt: string | null = null;
             if (provider === "kimi-coding" || provider === "kimi-coding-apikey") {
               try {
@@ -3803,9 +3820,12 @@ async function handleChatCoreInner({
                 `[provider] Node ${errorConnectionId} ModelScope model quota exhausted (${statusCode}) for ${targetModel} - ${Math.ceil(quotaCooldownMs / 1000)}s (connection stays active)`
               );
             } else if (
+              // #21440: a timed, self-recovering account-level usage limit outranks the
+              // per-model lock; the final branch below records the connection cooldown.
+              recoverableUsageLimitResetMs === null &&
               // #20969: keep the upstream message/status on the model lock — the connection
               // stays active, so nothing else records why this model is cooling down.
-              lockModelIfPerModelQuota(
+              (lockModelIfPerModelQuota(
                 provider,
                 errorConnectionId,
                 model,
@@ -3814,17 +3834,17 @@ async function handleChatCoreInner({
                 undefined,
                 { lastError: persistentMessage, errorCode: statusCode }
               ) ||
-              (targetModel &&
-                targetModel !== model &&
-                lockModelIfPerModelQuota(
-                  provider,
-                  errorConnectionId,
-                  targetModel,
-                  "quota_exhausted",
-                  quotaCooldownMs,
-                  undefined,
-                  { lastError: persistentMessage, errorCode: statusCode }
-                ))
+                (targetModel &&
+                  targetModel !== model &&
+                  lockModelIfPerModelQuota(
+                    provider,
+                    errorConnectionId,
+                    targetModel,
+                    "quota_exhausted",
+                    quotaCooldownMs,
+                    undefined,
+                    { lastError: persistentMessage, errorCode: statusCode }
+                  )))
             ) {
               const quotaScope = getQuotaScopeLabelForProvider(provider, targetModel);
               console.warn(
@@ -3873,17 +3893,46 @@ async function handleChatCoreInner({
                 `[provider] Node ${errorConnectionId} free quota exhausted (${statusCode}) for ${targetModel} -- ${lockNote}, connection stays active`
               );
             } else {
-              await writeTerminalStatus(
-                errorConnectionId,
-                {
-                  testStatus: "credits_exhausted",
-                  lastError: persistentMessage,
+              // #21250/#21440: persist the temporary cooldown until the regain-access date
+              // instead of the terminal credits_exhausted status (a terminal status also makes
+              // markAccountUnavailable() skip the temporary cooldown on the same request).
+              if (recoverableUsageLimitResetMs !== null) {
+                const metadata = {
                   lastErrorType: errorType,
-                  errorCode: String(statusCode),
-                },
-                "production"
-              );
-              console.warn(`[provider] Node ${errorConnectionId} exhausted quota (${statusCode})`);
+                  lastError: persistentMessage,
+                  lastErrorAt: new Date().toISOString(),
+                  errorCode: statusCode,
+                };
+                if (isConnectionCoolingDisabled(errorConnectionId)) {
+                  await updateProviderConnection(errorConnectionId, metadata);
+                  console.warn(
+                    `[provider] Node ${errorConnectionId} timed API usage limit (${statusCode}) -- cooling opted out, no cooldown`
+                  );
+                } else {
+                  const until = new Date(Date.now() + recoverableUsageLimitResetMs).toISOString();
+                  await updateProviderConnection(errorConnectionId, {
+                    ...metadata,
+                    testStatus: "unavailable",
+                    rateLimitedUntil: until,
+                    backoffLevel: 0,
+                  });
+                  console.warn(
+                    `[provider] Node ${errorConnectionId} timed API usage limit (${statusCode}) -- cools until ${until}`
+                  );
+                }
+              } else {
+                await writeTerminalStatus(
+                  errorConnectionId,
+                  {
+                    testStatus: "credits_exhausted",
+                    lastError: persistentMessage,
+                    lastErrorType: errorType,
+                    errorCode: String(statusCode),
+                  },
+                  "production"
+                );
+                console.warn(`[provider] Node ${errorConnectionId} exhausted quota (${statusCode})`);
+              }
             }
           }
         } else if (errorType === PROVIDER_ERROR_TYPES.UNAUTHORIZED) {
