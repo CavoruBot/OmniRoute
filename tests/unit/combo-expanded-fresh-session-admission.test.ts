@@ -846,3 +846,84 @@ test("review 4: a Muse API-key pin needs no OAuth session id but still respects 
     release();
   }
 });
+
+test("repro A: an opted-in Muse OAuth pin without a session id answers 400, not 502", async () => {
+  const provider = "muse-code";
+  const oauthIds: string[] = [];
+  for (const name of ["pin-oauth-one", "pin-oauth-two"]) {
+    const row = await providersDb.createProviderConnection({
+      provider,
+      name,
+      authType: "oauth",
+      accessToken: `synthetic-${name}`,
+      refreshToken: `dca:${name}`,
+      isActive: true,
+      testStatus: "active",
+    });
+    oauthIds.push(String(row.id));
+  }
+  await combosDb.createCombo({
+    name: "muse-oauth-pin",
+    strategy: "priority",
+    models: [{ model: "muse-code/muse-wonder-1.0-contributor", connectionId: oauthIds[0] }],
+    config: { respectPinnedSessionAdmission: true, maxRetries: 0, fallbackDelayMs: 0 },
+  });
+  let inference = 0;
+  globalThis.fetch = async () => {
+    inference++;
+    return buildOpenAIResponse("OK", "muse-wonder-1.0-contributor");
+  };
+  const response = await handleChat(
+    buildRequest({
+      body: {
+        model: "muse-oauth-pin",
+        stream: false,
+        messages: [{ role: "user", content: "synthetic Muse OAuth request without a session id" }],
+      },
+    })
+  );
+  const body = await response.text();
+  assert.equal(response.status, 400, body);
+  assert.match(body, /explicit session ID or prompt_cache_key/i);
+  assert.equal(inference, 0);
+});
+
+test("repro B: a global-fallback redirect to an expansion combo keeps its default routing", async () => {
+  const a = await seedAccount("ff-expand-a", 1, 1);
+  const b = await seedAccount("ff-expand-b", 2, null);
+  const primary = await harness.seedConnection("claude");
+  await combosDb.createCombo({
+    name: "ff-primary",
+    strategy: "priority",
+    models: [{ model: "claude/claude-sonnet-4.6", connectionId: primary.id }],
+    config: { maxRetries: 0, fallbackDelayMs: 0 },
+  });
+  const fallback = await createExpandingCombo("auto/ff-expand", "openai/gpt-4.1");
+  await settingsDb.updateSettings({ globalFallbackModel: fallback });
+  const dispatched: string[] = [];
+  globalThis.fetch = async (_input, init) => {
+    const model = JSON.parse(String(init?.body)).model;
+    if (model === "claude-sonnet-4.6") {
+      dispatched.push(model);
+      return Response.json({ error: { message: "synthetic upstream unavailable" } }, { status: 503 });
+    }
+    const token = new Headers(init?.headers).get("authorization")?.replace(/^Bearer /, "") ?? "";
+    dispatched.push(token);
+    return buildOpenAIResponse("fallback answered", model);
+  };
+  const release = await occupy(a, 1);
+  try {
+    const response = await chat("ff-primary", "ff-expand-session");
+    assert.equal(response.status, 200, await response.text());
+    assert.ok(dispatched.includes("claude-sonnet-4.6"));
+    assert.deepEqual(
+      dispatched.filter((item) => item !== "claude-sonnet-4.6"),
+      [a.token],
+      "the expansion combo's own default keeps serving its pinned account A"
+    );
+    assert.ok(!dispatched.includes(b.token), "B is free but the redirect must not apply admission");
+  } finally {
+    release();
+    await settingsDb.updateSettings({ globalFallbackModel: "" });
+  }
+});

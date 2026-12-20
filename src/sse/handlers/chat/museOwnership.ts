@@ -124,7 +124,17 @@ export async function museSessionIsOwned(args: {
   );
   if (!usesMuseOAuthOwnership(connections, args.forcedConnectionId)) return false;
   const oauthAccounts = connections.filter((item) => item.authType === "oauth").length;
-  const scope = museSessionScopeFor(args.body, args.headers, args.apiKeyId, oauthAccounts);
+  let scope: string | null;
+  try {
+    scope = museSessionScopeFor(args.body, args.headers, args.apiKeyId, oauthAccounts);
+  } catch (error) {
+    // A missing session id is a request-shape refusal, not an ownership verdict: the
+    // claim path answers it with its 400. This boolean predicate feeds combo preflight
+    // and provider failover, where a throw would surface as a 502 "unexpected error".
+    // Any other ownership error is a real conflict and still propagates to the caller.
+    if (error instanceof MuseOwnershipError && error.status === 400) return false;
+    throw error;
+  }
   if (!scope) return false;
   return Boolean(readMuseOwnershipValue(`session:${scope}`)) || museScopeHasRecordedItems(scope);
 }

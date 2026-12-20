@@ -4,7 +4,7 @@ import { getComboPreflightModelInfo } from "./chat/comboPreflightModelInfo.ts";
 import { requiresQoderHttpTransport } from "@omniroute/open-sse/services/qoderCapabilities";
 import { randomUUID } from "crypto";
 import { resolveChatRequestBody } from "./requestBody";
-import { getComboCredentialAvailability } from "./comboCredentialAvailability.ts";
+import { createComboCredentialPreselection } from "./chat/comboCredentialPreselection.ts";
 import {
   comboDispatchConnectionOptions,
   comboConnectionAdmissionOptions,
@@ -525,10 +525,6 @@ export function normalizeChatPrompt(
 
   return { ...rest, messages: [{ role: "user", content: parsed.data }] };
 }
-
-/** Non-OAuth combo preflight credentials are cached only when no affinity binding is pending. */
-const canCacheComboCredentials = (creds: object, affinityBindingPending: boolean) =>
-  "authType" in creds && creds.authType !== "oauth" && !affinityBindingPending;
 
 async function handleAdmittedChat(
   request: any,
@@ -1295,7 +1291,6 @@ async function handleAdmittedChat(
 
     // Pre-check function used by combo routing. A live-test marker may skip
     // availability only after target authorization succeeds.
-    const comboPreselectedCredentials = new Map<string, any>();
     let pinnedSessionAdmissionBlocked = false;
     const notePinnedSessionAdmissionBlocked = () => {
       pinnedSessionAdmissionBlocked = true;
@@ -1303,21 +1298,6 @@ async function handleAdmittedChat(
     const foregroundDispatches: Array<{ upstreamDispatchedAt?: number | null }> = [];
     const trackComboDispatch = (sink: { upstreamDispatchedAt?: number | null }) => {
       foregroundDispatches.push(sink);
-    };
-    const getComboCredentialCacheKey = (
-      modelString: string,
-      target?: { connectionId?: string | null; executionKey?: string | null }
-    ) => `${target?.executionKey || target?.connectionId || ""}:${modelString}`;
-    const takeComboPreselectedCredentials = (
-      modelString: string,
-      target?: ComboAvailabilityTarget
-    ) => {
-      // Even another child combo can have left credentials under the same step key.
-      if (target?.pinnedSessionAdmission === true) return undefined;
-      const key = getComboCredentialCacheKey(modelString, target);
-      const credentials = comboPreselectedCredentials.get(key);
-      comboPreselectedCredentials.delete(key);
-      return credentials;
     };
     const availabilityForTarget = (modelString: string) =>
       modelAvailabilitySelectionOptions(
@@ -1331,35 +1311,10 @@ async function handleAdmittedChat(
       (settings || {}) as AffinityPinSettings
     );
     const affinityBindingPending = Boolean(sessionAffinityKey && affinityTtlMs > 0);
-    const evaluateComboCredentials = (
-      creds: Awaited<ReturnType<typeof getProviderCredentialsWithQuotaPreflight>>,
-      modelString: string,
-      target: ComboAvailabilityTarget | undefined,
-      recordState: boolean
-    ) => {
-      if (
-        recordState &&
-        creds &&
-        "pinnedSessionAdmissionBlocked" in creds &&
-        creds.pinnedSessionAdmissionBlocked
-      )
-        notePinnedSessionAdmissionBlocked();
-      const availability = getComboCredentialAvailability(creds);
-      if (availability !== true) return availability;
-      // OAuth selection must happen atomically with occupancy reservation in the
-      // actual dispatch. Availability preflight may finish well before a combo
-      // target runs, so caching OAuth credentials here would reintroduce a race.
-      // Affinity must likewise bind at dispatch, and opted-in configured pins
-      // re-select because their running counts may have changed since preflight.
-      if (
-        canCacheComboCredentials(
-          creds,
-          affinityBindingPending || target?.pinnedSessionAdmission === true
-        )
-      )
-        comboPreselectedCredentials.set(getComboCredentialCacheKey(modelString, target), creds);
-      return true;
-    };
+    const comboPreselection = createComboCredentialPreselection({
+      affinityBindingPending,
+      onPinnedSessionAdmissionBlocked: notePinnedSessionAdmissionBlocked,
+    });
     // An owned Muse session continues on its owner: not a fresh admission (#22553).
     const museAdmissionTarget = <
       T extends {
@@ -1421,7 +1376,7 @@ async function handleAdmittedChat(
       if (agentGuardRefusal({ request, provider, modelStr: modelString, apiKeyInfo, recordState }))
         return "agent_guard_refused" as const;
       const resolvedModel = modelInfo.model || modelString;
-      const githubGate = await ghComboGate(comboPreselectedCredentials, provider, resolvedModel);
+      const githubGate = await ghComboGate(comboPreselection.scope, provider, resolvedModel);
       if (githubGate !== null) return githubGate;
       const restrictions = await resolveScopedConnectionRestrictions(
         resolveConnectionRestrictions(apiKeyInfo, target, true),
@@ -1457,7 +1412,7 @@ async function handleAdmittedChat(
           ...(managedLease ? { lease: credentialLease(managedLease) } : {}),
         }
       );
-      return evaluateComboCredentials(creds, modelString, target, recordState);
+      return comboPreselection.evaluate(creds, modelString, target, recordState);
     };
 
     const relayConfig =
@@ -1549,7 +1504,7 @@ async function handleAdmittedChat(
             skipUpstreamRetry: target?.failoverBeforeRetry ?? false,
             ...comboTargetSelectionOptions(target),
             ignoreCachedQuotaExhaustion: target?.ignoreCachedQuotaExhaustion === true,
-            preselectedCredentials: takeComboPreselectedCredentials(m, target),
+            preselectedCredentials: comboPreselection.take(m, target),
             cachedSettings: settings,
             providerId: comboTargetCredentialProviderId(target),
             correlationId: reqId,
@@ -1606,10 +1561,7 @@ async function handleAdmittedChat(
       }),
     });
 
-    for (const credentials of comboPreselectedCredentials.values()) {
-      credentials.releaseOAuthSession?.();
-    }
-    comboPreselectedCredentials.clear();
+    comboPreselection.releaseAll();
 
     // ── Global Fallback Provider (#689) ────────────────────────────────────
     // If combo exhausted all models, try the global fallback before giving up. A local pressure
@@ -2060,7 +2012,12 @@ async function handleSingleModelChat(
               resolvedPolicy.comboAuthorizationOptions(apiKeyInfo, redirectCombo.name, false)),
             isVirtualAutoCombo: resolved.isVirtualAutoCombo,
             // The redirected combo's own target pin and allow-list win over the caller's pin.
-            ...comboDispatchConnectionOptions(resolvedTarget),
+            // Only an opted-in configured pin forwards admission markers here: an account the
+            // redirect expanded keeps its established forced-account dispatch (no behavior
+            // change for combos that never set respectPinnedSessionAdmission).
+            ...(resolvedTarget?.pinnedSessionAdmission === true
+              ? comboConnectionAdmissionOptions(resolvedTarget)
+              : {}),
             forcedConnectionId:
               resolvedTarget?.connectionId ?? runtimeOptions?.forcedConnectionId ?? null,
             notePinnedSessionAdmissionBlocked: isShadow
