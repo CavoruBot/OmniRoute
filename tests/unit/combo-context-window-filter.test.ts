@@ -720,7 +720,9 @@ test("#19257: Auto keeps score order of fitting targets when an undersized targe
   }
 });
 
-test("zero output headroom is demoted within the context-preferred tier", () => {
+// #23627 review: a manually trusted override keeps its context subtier ahead of
+// catalog-only targets (#13870); headroom only reorders targets inside a subtier.
+test("a zero-headroom override-verified target keeps its context subtier ahead of catalog-only targets", () => {
   saveModelsDevCapabilities({
     "unit-zero-headroom": {
       manual: capabilityEntryWithLimits(1_000_000, 1_000_000, 1024),
@@ -742,12 +744,124 @@ test("zero output headroom is demoted within the context-preferred tier", () => 
 
     assert.deepEqual(
       ordered.map((entry) => entry.modelStr),
-      [catalog.modelStr, manual.modelStr, small.modelStr],
-      "a context-fitting target with positive output headroom precedes a manually trusted target with none"
+      [manual.modelStr, catalog.modelStr, small.modelStr],
+      "the override-verified subtier outranks catalog-only targets regardless of output headroom"
     );
   } finally {
     removeModelContextOverride("unit-zero-headroom", "manual");
   }
+});
+
+test("zero-headroom demotion partitions inside a context subtier", () => {
+  saveModelsDevCapabilities({
+    "unit-subtier-headroom": {
+      capped: capabilityEntryWithLimits(1_000_000, 1_000_000, 1024),
+      available: capabilityEntryWithLimits(1_000_000, 1_000_000, 4096),
+      small: capabilityEntryWithLimits(1_000_000, 8_000, 4096),
+    },
+  });
+  const capped = target("unit-subtier-headroom/capped");
+  const available = target("unit-subtier-headroom/available");
+  const small = target("unit-subtier-headroom/small");
+
+  const ordered = filterTargetsByRequestCompatibility(
+    [capped, available, small],
+    { messages: [{ role: "user", content: "x".repeat(40_000) }], max_tokens: 1024 },
+    noopLog
+  );
+
+  assert.deepEqual(
+    ordered.map((entry) => entry.modelStr),
+    [available.modelStr, capped.modelStr, small.modelStr],
+    "inside the catalog-only subtier the target with positive output headroom moves first"
+  );
+});
+
+// #23627 review: the tier context tiering computed must survive an unchanged-order
+// return; rebuilding it lets an unknown-context target outrank a known-fitting one.
+test("context tiering order survives when the tier leaves the order unchanged", () => {
+  saveModelsDevCapabilities({
+    "unit-tier-unchanged": {
+      fitting: capabilityEntryWithLimits(1_000_000, 1_000_000, 1024),
+      unknown: { ...capabilityEntryWithLimits(null, null), limit_output: 4096 },
+      small: capabilityEntryWithLimits(1_000_000, 8_000, 4096),
+    },
+  });
+  const fitting = target("unit-tier-unchanged/fitting");
+  const unknown = target("unit-tier-unchanged/unknown");
+  const small = target("unit-tier-unchanged/small");
+
+  const ordered = filterTargetsByRequestCompatibility(
+    [fitting, unknown, small],
+    { messages: [{ role: "user", content: "x".repeat(40_000) }], max_tokens: 1024 },
+    noopLog
+  );
+
+  assert.deepEqual(
+    ordered.map((entry) => entry.modelStr),
+    [fitting.modelStr, unknown.modelStr, small.modelStr],
+    "a known-fitting target keeps first place over a catalog-unknown fallback"
+  );
+});
+
+// #23627 review: the same tier must survive the partial-compatibility return
+// (a hard-rejected target removed, the rest kept) instead of being rebuilt.
+test("context tiering order survives the partial-compatibility return", () => {
+  saveModelsDevCapabilities({
+    "unit-tier-partial": {
+      fitting: capabilityEntryWithLimits(1_000_000, 1_000_000, 1024),
+      unknown: { ...capabilityEntryWithLimits(null, null), limit_output: 4096 },
+      small: capabilityEntryWithLimits(1_000_000, 8_000, 4096),
+      notools: { ...capabilityEntryWithLimits(1_000_000, 1_000_000, 4096), tool_call: false },
+    },
+  });
+  const fitting = target("unit-tier-partial/fitting");
+  const unknown = target("unit-tier-partial/unknown");
+  const small = target("unit-tier-partial/small");
+  const notools = target("unit-tier-partial/notools");
+
+  const ordered = filterTargetsByRequestCompatibility(
+    [fitting, unknown, small, notools],
+    {
+      messages: [{ role: "user", content: "x".repeat(40_000) }],
+      max_tokens: 1024,
+      tools: [{ type: "function", function: { name: "lookup", parameters: {} } }],
+    },
+    noopLog
+  );
+
+  assert.deepEqual(
+    ordered.map((entry) => entry.modelStr),
+    [fitting.modelStr, unknown.modelStr, small.modelStr],
+    "the known-fitting target keeps first place after the tool-incapable target is dropped"
+  );
+});
+
+// #23627 review: a missing ceiling is not evidence of exhaustion, so it must not
+// move ahead of a target whose ceiling is known.
+test("zero-headroom demotion never promotes an unknown output ceiling above a known one", () => {
+  saveModelsDevCapabilities({
+    "unit-unknown-output": {
+      capped: capabilityEntryWithLimits(1_000_000, 1_000_000, 1024),
+      unknown: { ...capabilityEntryWithLimits(1_000_000, 1_000_000), limit_output: null },
+      available: capabilityEntryWithLimits(1_000_000, 1_000_000, 4096),
+    },
+  });
+  const capped = target("unit-unknown-output/capped");
+  const unknown = target("unit-unknown-output/unknown");
+  const available = target("unit-unknown-output/available");
+
+  const ordered = filterTargetsByRequestCompatibility(
+    [capped, unknown, available],
+    { messages: [{ role: "user", content: "hello" }], max_tokens: 1024 },
+    noopLog
+  );
+
+  assert.deepEqual(
+    ordered.map((entry) => entry.modelStr),
+    [available.modelStr, capped.modelStr, unknown.modelStr],
+    "only a known ceiling above max_tokens moves ahead; an unknown ceiling is never promoted over a known one"
+  );
 });
 
 test("zero-headroom demotion applies when the capped target has unknown context", () => {
@@ -769,6 +883,28 @@ test("zero-headroom demotion applies when the capped target has unknown context"
   assert.deepEqual(
     ordered.map((entry) => entry.modelStr),
     [available.modelStr, capped.modelStr]
+  );
+});
+
+// #23627: a requested output above the ceiling is already a hard rejection, so the
+// demotion must never be the mechanism that keeps such a target out of first place.
+test("a target whose ceiling is below max_tokens is filtered, not merely demoted", () => {
+  saveModelsDevCapabilities({
+    "unit-below-ceiling": {
+      capped: capabilityEntryWithLimits(1_000_000, 1_000_000, 1024),
+      available: capabilityEntryWithLimits(1_000_000, 1_000_000, 4096),
+    },
+  });
+
+  const ordered = filterTargetsByRequestCompatibility(
+    [target("unit-below-ceiling/capped"), target("unit-below-ceiling/available")],
+    { messages: [{ role: "user", content: "hello" }], max_tokens: 2048 },
+    noopLog
+  );
+
+  assert.deepEqual(
+    ordered.map((entry) => entry.modelStr),
+    ["unit-below-ceiling/available"]
   );
 });
 
@@ -799,4 +935,75 @@ test("priority combo dispatches to a target with output headroom first", async (
 
   assert.equal(response.status, 200);
   assert.deepEqual(calls, ["unit-request-headroom/available"]);
+});
+
+test("priority combo applies headroom inside the fit-order context tier", async () => {
+  saveModelsDevCapabilities({
+    "unit-priority-tier": {
+      capped: capabilityEntryWithLimits(1_000_000, 1_000_000, 1024),
+      available: capabilityEntryWithLimits(1_000_000, 1_000_000, 4096),
+      small: capabilityEntryWithLimits(1_000_000, 8_000, 4096),
+    },
+  });
+  const calls: string[] = [];
+  const response = await handleComboChat({
+    body: { messages: [{ role: "user", content: "x".repeat(40_000) }], max_tokens: 1024 },
+    combo: {
+      name: "priority-zero-headroom-tier",
+      strategy: "priority",
+      models: [
+        "unit-priority-tier/capped",
+        "unit-priority-tier/available",
+        "unit-priority-tier/small",
+      ],
+    },
+    handleSingleModel: async (_body: Record<string, unknown>, modelStr: string) => {
+      calls.push(modelStr);
+      return new Response(JSON.stringify({ choices: [{ message: { content: "answer" } }] }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    },
+    log: noopLog,
+  });
+
+  assert.equal(response.status, 200);
+  assert.deepEqual(
+    calls,
+    ["unit-priority-tier/available"],
+    "priority keeps its saved order among fitting targets, except for the output-headroom split"
+  );
+});
+
+test("round-robin combo rotates to a target with output headroom first", async () => {
+  saveModelsDevCapabilities({
+    "unit-rr-headroom": {
+      capped: capabilityEntryWithLimits(1_000_000, 1_000_000, 1024),
+      available: capabilityEntryWithLimits(1_000_000, 1_000_000, 4096),
+    },
+  });
+  const calls: string[] = [];
+  const response = await handleComboChat({
+    body: { messages: [{ role: "user", content: "hello" }], max_tokens: 1024 },
+    combo: {
+      name: "zero-headroom-round-robin",
+      strategy: "round-robin",
+      models: ["unit-rr-headroom/capped", "unit-rr-headroom/available"],
+    },
+    handleSingleModel: async (_body: Record<string, unknown>, modelStr: string) => {
+      calls.push(modelStr);
+      return new Response(JSON.stringify({ choices: [{ message: { content: "answer" } }] }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    },
+    log: noopLog,
+  });
+
+  assert.equal(response.status, 200);
+  assert.deepEqual(
+    calls,
+    ["unit-rr-headroom/available"],
+    "the rotation order demotes the zero-headroom target behind the viable sibling"
+  );
 });

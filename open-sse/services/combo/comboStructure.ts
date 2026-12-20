@@ -802,19 +802,70 @@ function preferConfirmedVisionTargets(
 }
 
 /**
- * Keep a target with no output headroom behind viable targets in the context-
- * preferred tier. A ceiling equal to the request is already exhausted: it may
- * pass the hard output-cap filter, but cannot return any answer tokens after
- * spending the full budget on reasoning. Unknown ceilings remain in strategy
- * order because they are not evidence that a target is exhausted.
+ * Stable split of ONE context tier by output headroom: only a target whose known
+ * ceiling is strictly above the request's `max_tokens` moves ahead. A ceiling
+ * equal to the request is already exhausted — it passes the hard output-cap
+ * filter but cannot return any answer tokens after spending the full budget on
+ * reasoning. An unknown ceiling is missing data, not evidence of exhaustion, so
+ * it is never promoted over a known ceiling; a sibling with a known ceiling
+ * above the request moves ahead of it (#23627 review).
  */
-function demoteZeroHeadroomTargets(
+function orderTierByOutputHeadroom(
+  tier: readonly ResolvedComboTarget[],
+  requirements: RequestCompatibilityRequirements
+): readonly ResolvedComboTarget[] {
+  const hasKnownHeadroom = (target: ResolvedComboTarget) => {
+    const { maxOutputTokens } = getResolvedModelCapabilities({
+      provider: target.providerId || target.provider || null,
+      model: target.modelStr,
+    });
+    return (
+      typeof maxOutputTokens === "number" && maxOutputTokens > requirements.requestedOutputTokens
+    );
+  };
+  const withHeadroom = tier.filter(hasKnownHeadroom);
+  if (withHeadroom.length === 0 || withHeadroom.length === tier.length) return tier;
+  const promoted = new Set(withHeadroom);
+  return [...withHeadroom, ...tier.filter((target) => !promoted.has(target))];
+}
+
+/** Recompute the context-preferred tier when the caller did not hand one over. */
+function contextPreferredTier(
+  targets: ResolvedComboTarget[],
+  requirements: RequestCompatibilityRequirements,
+  targetRequirements: Map<ResolvedComboTarget, RequestCompatibilityRequirements>
+): ResolvedComboTarget[] {
+  if (requirements.requiredContextTokens <= 0) return targets;
+  return targets.filter(
+    (target) =>
+      evaluateContextLimit(
+        getResolvedModelCapabilities({
+          provider: target.providerId || target.provider || null,
+          model: target.modelStr,
+        }),
+        targetRequirements.get(target) ?? requirements,
+        target.modelStr
+      ) !== false
+  );
+}
+
+/**
+ * Order each context tier it is given by output headroom. `preferredTiers` is the
+ * context precedence the filter computed, one array per subtier (override-
+ * verified, override-trusted rejects, catalog-only), in order. Partitioning
+ * inside a subtier — rather than across the whole preferred set — keeps the
+ * #13870 override trust boundary: output headroom never moves a catalog-only
+ * target ahead of an operator-verified override. Without tiers the context-fit
+ * verdict supplies a single tier. Missing tiers are only a fallback, because
+ * rebuilding them treats an unknown-context target as preferred.
+ */
+function orderPreferredTiersByOutputHeadroom(
   targets: ResolvedComboTarget[],
   requirements: RequestCompatibilityRequirements,
   targetRequirements: Map<ResolvedComboTarget, RequestCompatibilityRequirements>,
   log: ComboLogger,
   label: string,
-  preferredTargets?: ReadonlySet<ResolvedComboTarget>,
+  preferredTiers?: ReadonlyArray<ReadonlyArray<ResolvedComboTarget>>,
   outputLimitAdvisory = false
 ): ResolvedComboTarget[] {
   // Advisory mode explicitly preserves the operator's saved target order even
@@ -823,50 +874,27 @@ function demoteZeroHeadroomTargets(
     return targets;
   }
 
-  const contextPreferred = preferredTargets
-    ? targets.filter((target) => preferredTargets.has(target))
-    : requirements.requiredContextTokens > 0
-      ? targets.filter(
-          (target) =>
-            evaluateContextLimit(
-              getResolvedModelCapabilities({
-                provider: target.providerId || target.provider || null,
-                model: target.modelStr,
-              }),
-              targetRequirements.get(target) ?? requirements,
-              target.modelStr
-            ) !== false
-        )
-      : targets;
-  const preferredSet = new Set(contextPreferred);
+  const tiers =
+    preferredTiers && preferredTiers.length > 0
+      ? preferredTiers
+      : [contextPreferredTier(targets, requirements, targetRequirements)];
+  const tierMembers = new Set(tiers.flat());
   const slots = targets
-    .map((target, index) => (preferredSet.has(target) ? index : -1))
+    .map((target, index) => (tierMembers.has(target) ? index : -1))
     .filter((index) => index >= 0);
-  if (slots.length < 2) return targets;
+  const preferredOrder = tiers.flatMap((tier) => orderTierByOutputHeadroom(tier, requirements));
+  // The tiers are drawn from `targets`; anything else means they do not describe
+  // the slots they would fill, so keep the input order.
+  if (slots.length < 2 || preferredOrder.length !== slots.length) return targets;
 
-  const hasZeroHeadroom = (target: ResolvedComboTarget) => {
-    const { maxOutputTokens } = getResolvedModelCapabilities({
-      provider: target.providerId || target.provider || null,
-      model: target.modelStr,
-    });
-    return (
-      typeof maxOutputTokens === "number" &&
-      maxOutputTokens > 0 &&
-      maxOutputTokens <= requirements.requestedOutputTokens
-    );
-  };
-  const withHeadroom = contextPreferred.filter((target) => !hasZeroHeadroom(target));
-  const withoutHeadroom = contextPreferred.filter(hasZeroHeadroom);
-  if (withoutHeadroom.length === 0 || withHeadroom.length === 0) return targets;
-
-  const preferredOrder = [...withHeadroom, ...withoutHeadroom];
   const reordered = [...targets];
   slots.forEach((slot, index) => {
     reordered[slot] = preferredOrder[index];
   });
+  if (reordered.every((target, index) => target === targets[index])) return targets;
   log.info(
     "COMBO",
-    `${label}: zero-output-headroom targets demoted behind viable context-preferred targets to ${reordered
+    `${label}: ordered context-preferred targets by output headroom to ${reordered
       .map((target) => target.modelStr)
       .join(", ")}`
   );
@@ -930,6 +958,11 @@ function filterTargetsWithCompatibilityDetails(
   const rejected: Array<{ target: ResolvedComboTarget; reasons: string[] }> = [];
   const targetReasons = new Map<ResolvedComboTarget, string[]>();
   const targetRequirements = details?.contextRequirementsByTarget ?? new Map();
+  // The context subtiers this filter computed, in precedence order. The output
+  // headroom ordering partitions inside each one, and every return path must
+  // reuse them: recomputing from `evaluateContextLimit` promotes unknown-context
+  // targets and drops a near-boundary manual reject (#23627 review).
+  let contextPreferredTiers: ResolvedComboTarget[][] = [];
   const requirementsFor = (target: ResolvedComboTarget) =>
     targetRequirements.get(target) ?? requirements;
   for (const target of targets) {
@@ -988,6 +1021,11 @@ function filterTargetsWithCompatibilityDetails(
       : [...overrideVerifiedCompatible, ...overrideTrustedRejects, ...catalogOnlyCompatible];
     if (preferredTier.length > 0) {
       const preferredSet = new Set(preferredTier);
+      contextPreferredTiers = (
+        keepFitOrder
+          ? [knownContextCompatible]
+          : [overrideVerifiedCompatible, overrideTrustedRejects, catalogOnlyCompatible]
+      ).filter((tier) => tier.length > 0);
       const reordered = [
         ...preferredTier,
         ...compatible.filter((target) => !preferredSet.has(target)),
@@ -1006,13 +1044,13 @@ function filterTargetsWithCompatibilityDetails(
             .join(", ")}`
         );
         return preferConfirmedVisionTargets(
-          demoteZeroHeadroomTargets(
+          orderPreferredTiersByOutputHeadroom(
             reordered,
             requirements,
             targetRequirements,
             log,
             label,
-            preferredSet,
+            contextPreferredTiers,
             outputLimitAdvisory
           ),
           requirements
@@ -1023,13 +1061,13 @@ function filterTargetsWithCompatibilityDetails(
 
   if (compatible.length === targets.length) {
     return preferConfirmedVisionTargets(
-      demoteZeroHeadroomTargets(
+      orderPreferredTiersByOutputHeadroom(
         compatible,
         requirements,
         targetRequirements,
         log,
         label,
-        undefined,
+        contextPreferredTiers,
         outputLimitAdvisory
       ),
       requirements
@@ -1144,13 +1182,13 @@ function filterTargetsWithCompatibilityDetails(
     );
   }
   return preferConfirmedVisionTargets(
-    demoteZeroHeadroomTargets(
+    orderPreferredTiersByOutputHeadroom(
       compatible,
       requirements,
       targetRequirements,
       log,
       label,
-      undefined,
+      contextPreferredTiers,
       outputLimitAdvisory
     ),
     requirements
