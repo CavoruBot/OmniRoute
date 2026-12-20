@@ -105,11 +105,6 @@ const THINKING_ONLY: Array<[string, Record<string, unknown>]> = [
   ["message_stop", { type: "message_stop" }],
 ];
 
-function upstream(body: string) {
-  return async () =>
-    new Response(body, { status: 200, headers: { "content-type": "text/event-stream" } });
-}
-
 function streamCall() {
   return messagesRoute.POST(
     new Request("http://localhost/v1/messages", {
@@ -138,6 +133,18 @@ async function withPreflight<T>(value: string | undefined, fn: () => Promise<T>)
   }
 }
 
+/**
+ * Run one request and consume its whole body while the flag is still set. The streaming
+ * tail reads the flag when the body is produced, not when POST() returns, so restoring it
+ * before `res.text()` would exercise the release path instead of the preflight.
+ */
+async function streamWithPreflight(value: string | undefined) {
+  return withPreflight(value, async () => {
+    const res = await streamCall();
+    return { res, body: await res.text() };
+  });
+}
+
 test("the preflight is off by default and turns on with true, 1, yes or on", async () => {
   await withPreflight(undefined, async () =>
     assert.equal(isClaudeEmptyStreamPreflightEnabled(), false)
@@ -164,29 +171,42 @@ function countingUpstream(body: string) {
   return counter;
 }
 
-// The 502 is decided before the first byte, so the gateway's bounded retry gets the turn
-// again. Whether the client then sees the 502 as its status depends on the keepalive
-// threshold (1 s here): the retries of this test outlast it and the stream is committed.
-test("preflight on: an empty Claude stream is caught before the first byte and retried", async () => {
+// The 502 is decided before the first byte, so the empty-turn retry gets the turn once and
+// the client sees the failure instead of a successful empty turn. A cold start can outlast
+// the route's 1 s keepalive threshold before the second attempt finishes, in which case the
+// failure arrives as the in-band `event: error` frame of an already-committed 200 stream.
+test("preflight on: an empty Claude stream is failed before the first byte and retried once", async () => {
   const upstreamCalls = countingUpstream(sse([MSG_START]));
-  const res = await withPreflight("true", () => streamCall());
-  await res.text();
-  assert.ok(upstreamCalls.calls > 1, `the empty turn must be retried: ${upstreamCalls.calls}`);
+  const { res, body } = await streamWithPreflight("true");
+  assert.equal(
+    upstreamCalls.calls,
+    2,
+    `the empty turn must be retried exactly once: ${upstreamCalls.calls}`
+  );
+  assert.ok(
+    res.status === 502 || /event: error/.test(body),
+    `the client must see the failure, got ${res.status}`
+  );
+  const [connection] = await providersDb.getProviderConnections({ provider: "claude" });
+  assert.ok(
+    !connection?.rateLimitedUntil,
+    `an empty turn must not cool the account down: ${connection?.rateLimitedUntil}`
+  );
 });
 
 test("preflight off (default): the same empty stream is forwarded once, the release behavior", async () => {
   const upstreamCalls = countingUpstream(sse([MSG_START]));
-  const res = await withPreflight(undefined, () => streamCall());
+  const { res, body } = await streamWithPreflight(undefined);
   assert.equal(res.status, 200);
-  assert.match(await res.text(), /event: error/);
+  assert.match(body, /event: error/);
   assert.equal(upstreamCalls.calls, 1);
 });
 
 test("preflight on: a thinking-only turn that ends with end_turn is a 200 with its whole lifecycle", async () => {
-  globalThis.fetch = upstream(sse(THINKING_ONLY));
-  const res = await withPreflight("true", () => streamCall());
+  const upstreamCalls = countingUpstream(sse(THINKING_ONLY));
+  const { res, body } = await streamWithPreflight("true");
   assert.equal(res.status, 200);
-  const raw = await res.text();
-  assert.doesNotMatch(raw, /event: error/);
-  assert.match(raw, /event: message_stop/);
+  assert.doesNotMatch(body, /event: error/);
+  assert.match(body, /event: message_stop/);
+  assert.equal(upstreamCalls.calls, 1, "a thought answer must not be retried");
 });

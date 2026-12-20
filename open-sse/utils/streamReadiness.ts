@@ -1164,12 +1164,22 @@ export async function ensureStreamReadiness(
 
       if (readResult.done) {
         contentWatcher?.finish();
+        // A reasoning-only turn that the upstream itself ended on a normal stop is a
+        // complete answer with nothing user-visible to say (e.g. a signature-only Claude
+        // thinking block, #16072's normal-stop rule). It must not become a retryable
+        // empty_content 502. Reasoning progress without that terminal is still a truncated
+        // turn, and `message_start` followed by end of stream stays empty_content.
+        const isCompleteReasoningOnlyTurn =
+          contentWatcher != null &&
+          contentWatcher.reasoningProgress() > 0 &&
+          contentWatcher.sawNormalStopTerminal();
         if (
           contentProbeDeadline &&
           contentWatcher?.sawSseFrame() &&
           !contentWatcher.sawContent() &&
           !contentWatcher.sawError() &&
           !contentWatcher.sawLegitEmptyTerminal() &&
+          !isCompleteReasoningOnlyTurn &&
           !hasTrustedEmptyTurn(response)
         ) {
           const reason = "Provider returned empty content";

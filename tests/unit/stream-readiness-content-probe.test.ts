@@ -77,8 +77,8 @@ test("content probe preserves an executed native Claude empty turn", async () =>
   assert.equal(await result.response.text(), messageStart + messageDelta + messageStop);
 });
 
-test("opaque Claude signatures are progress, not output that commits the content probe", async () => {
-  const upstream = streamResponse([
+test("a complete signature-only Claude thinking turn is an answer, not empty_content", async () => {
+  const frames = [
     event("message_start", { message: { id: "msg-signature", content: [] } }),
     event("content_block_start", { index: 0, content_block: { type: "thinking", thinking: "" } }),
     event("content_block_delta", {
@@ -88,17 +88,48 @@ test("opaque Claude signatures are progress, not output that commits the content
     event("content_block_stop", { index: 0 }),
     event("message_delta", { delta: { stop_reason: "end_turn" } }),
     event("message_stop", {}),
-  ]);
+  ];
+  const upstream = streamResponse(frames);
   const executed = markEmptyTurnExecution(upstream, "https://api.anthropic.com/v1/messages", {
     connectionId: "signature-connection",
     apiKey: "test-key",
   });
   const result = await ensureStreamReadiness(executed, { timeoutMs: 500, contentProbeMs: 1_000 });
 
+  assert.equal(result.ok, true);
+  if (!result.ok) assert.fail("a turn that only thought and ended with end_turn is an answer");
+  assert.equal(await result.response.text(), frames.join(""));
+});
+
+test("message_start followed by end of stream stays empty_content with the probe armed", async () => {
+  const messageStart = event("message_start", {
+    message: { id: "msg-empty", type: "message", role: "assistant", content: [] },
+  });
+  const result = await ensureStreamReadiness(streamResponse([messageStart]), {
+    timeoutMs: 500,
+    contentProbeMs: 1_000,
+  });
+
   assert.equal(result.ok, false);
-  if (result.ok) assert.fail("an opaque signature cannot establish usable output");
+  if (result.ok) assert.fail("an empty Claude turn must be rejected before the first byte");
   assert.equal(result.code, "empty_content");
   assert.equal(result.response.status, 502);
+});
+
+test("reasoning progress without a normal stop stays empty_content", async () => {
+  const upstream = streamResponse([
+    event("message_start", { message: { id: "msg-cut", content: [] } }),
+    event("content_block_start", { index: 0, content_block: { type: "thinking", thinking: "" } }),
+    event("content_block_delta", {
+      index: 0,
+      delta: { type: "signature_delta", signature: "opaque-signature" },
+    }),
+  ]);
+  const result = await ensureStreamReadiness(upstream, { timeoutMs: 500, contentProbeMs: 1_000 });
+
+  assert.equal(result.ok, false);
+  if (result.ok) assert.fail("a turn cut off mid-thinking is not a complete answer");
+  assert.equal(result.code, "empty_content");
 });
 
 test("content probe bounds an empty lifecycle and returns empty_content at EOF", async () => {
