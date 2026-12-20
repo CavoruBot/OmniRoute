@@ -10,12 +10,16 @@ import {
 import { resolvePublicCred } from "@omniroute/open-sse/utils/publicCreds";
 import { generateCodeChallenge } from "./utils/pkce";
 
+// buildTokenData() turns this into an ISO date; anything beyond 10 years is not a
+// plausible OAuth TTL and can overflow Date, so reject it as a malformed response.
+const MAX_CHATGPT_TOKEN_TTL_SECONDS = 315_360_000;
+
 export const chatGptTokensSchema = z.object({
   access_token: z.string().min(1),
   refresh_token: z.string().min(1),
   id_token: z.string().min(1),
   token_type: z.string().refine((v) => v.toLowerCase() === "bearer"),
-  expires_in: z.number().positive(),
+  expires_in: z.number().positive().max(MAX_CHATGPT_TOKEN_TTL_SECONDS),
   scope: z.string(),
   earliest_refresh_at: z.union([z.string(), z.number()]).optional(),
 });

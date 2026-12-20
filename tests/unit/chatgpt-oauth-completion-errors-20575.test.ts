@@ -12,7 +12,8 @@ process.env.STORAGE_ENCRYPTION_KEY = "siwc-20575-test-encryption-key";
 process.env.JWT_SECRET = "siwc-20575-test-dashboard-secret";
 
 const { createChatGptAttempt } = await import("../../src/lib/oauth/chatgptProtocol.ts");
-const { saveChatGptAttempt } = await import("../../src/lib/oauth/chatgptAttempts.ts");
+const { getChatGptAttempt, saveChatGptAttempt } =
+  await import("../../src/lib/oauth/chatgptAttempts.ts");
 const { POST } = await import("../../src/app/api/oauth/chatgpt/session/route.ts");
 const { mintDashboardSessionToken } =
   await import("../../src/shared/utils/dashboardSessionToken.ts");
@@ -245,4 +246,96 @@ test("completeAttempt returns distinct, secret-free error codes for each failure
   assert.ok(!serializedLogs.includes("SECRET_CODE_DETAIL_DO_NOT_LEAK"));
   assert.ok(serializedLogs.includes("invalid_grant"));
   void db;
+});
+
+test("complete-url separates callback parsing from client-ID classification", async (t) => {
+  const { owner, send } = await makeSender();
+  const logged: unknown[][] = [];
+  t.mock.method(console, "error", (...args: unknown[]) => {
+    logged.push(args);
+  });
+  const { attempt } = createChatGptAttempt("https://router.example", 1455, "host-url", {
+    clientId: "oaiapp_original",
+    subject: "original-subject",
+    connectionId: "conn-url",
+  });
+  saveChatGptAttempt(attempt, owner);
+
+  const wrongState = `${attempt.redirectUri}?${new URLSearchParams({
+    code: "secret-auth-code-url",
+    state: "wrong-state",
+    client_id: "oaiapp_original",
+  })}`;
+  const parseFailure = await send({
+    action: "complete-url",
+    state: attempt.state,
+    callbackUrl: wrongState,
+  });
+  assert.equal(parseFailure.status, 400);
+  const parseFailureJson = await parseFailure.json();
+  assert.match(parseFailureJson.error.message, /Paste the complete callback URL/);
+  assert.notEqual(parseFailureJson.error.code, "client_id_mismatch");
+  assert.equal(getChatGptAttempt(attempt.state, owner)?.phase, "pending");
+
+  const mismatchedClient = `${attempt.redirectUri}?${new URLSearchParams({
+    code: "secret-auth-code-url",
+    state: attempt.state,
+    client_id: "oaiapp_other",
+  })}`;
+  const res = await send({
+    action: "complete-url",
+    state: attempt.state,
+    callbackUrl: mismatchedClient,
+  });
+  assert.equal(res.status, 400);
+  const text = await res.text();
+  const json = JSON.parse(text);
+  assert.equal(json.error.code, "client_id_mismatch");
+  assert.ok(!text.includes("secret-auth-code-url"));
+  assert.ok(!text.includes("oaiapp_other"));
+  assert.equal(getChatGptAttempt(attempt.state, owner)?.phase, "pending");
+  assert.equal(logged.length, 1);
+  const serializedLogs = JSON.stringify(logged);
+  assert.ok(serializedLogs.includes('"stage":"client_id"'));
+  assert.ok(!serializedLogs.includes("secret-auth-code-url"));
+  assert.ok(!serializedLogs.includes("oaiapp_other"));
+});
+
+test("an out-of-range expires_in is classified as an invalid token response", async (t) => {
+  const { owner, send } = await makeSender();
+  const logged: unknown[][] = [];
+  t.mock.method(console, "error", (...args: unknown[]) => {
+    logged.push(args);
+  });
+  const { attempt } = createChatGptAttempt("https://router.example", 1455, "host-ttl");
+  saveChatGptAttempt(attempt, owner);
+  const fetchMock = t.mock.method(globalThis, "fetch", async () =>
+    Response.json({
+      access_token: "secret-access-ttl",
+      refresh_token: "secret-refresh-ttl",
+      id_token: "not-a-valid-jwt",
+      token_type: "Bearer",
+      expires_in: 8640000000001,
+      scope: CHATGPT_PLAN_SCOPE,
+    })
+  );
+  const res = await send({
+    action: "complete",
+    state: attempt.state,
+    code: "secret-auth-code-ttl",
+    clientId: "oaiapp_ttl",
+  });
+  fetchMock.mock.restore();
+  assert.equal(res.status, 502);
+  const text = await res.text();
+  const json = JSON.parse(text);
+  assert.equal(json.error.code, "token_exchange_failed");
+  assert.match(json.error.message, /invalid token response/i);
+  assert.ok(!/account/i.test(json.error.message));
+  assert.ok(!text.includes("secret-access-ttl"));
+  assert.ok(!text.includes("secret-refresh-ttl"));
+  assert.equal(logged.length, 1);
+  const serializedLogs = JSON.stringify(logged);
+  assert.ok(serializedLogs.includes('"code":"token_exchange_failed"'));
+  assert.ok(!serializedLogs.includes("secret-access-ttl"));
 });
