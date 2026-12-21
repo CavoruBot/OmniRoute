@@ -834,6 +834,48 @@ test("Responses search failure and empty results settle as an explicit hosted-to
   }
 });
 
+test("Responses hosted search settles when the provider arguments parse to null", async () => {
+  const mutableBuiltins = builtinSkills as unknown as Record<
+    string,
+    (input: Record<string, unknown>) => Promise<Record<string, unknown>>
+  >;
+  const originalWebSearch = mutableBuiltins.web_search;
+  try {
+    for (const [payload, status, message] of [
+      [{ success: true, results: [] }, "completed", /no usable/],
+      [{ success: false, error: "private provider diagnostic" }, "failed", /Web search failed/],
+    ] as const) {
+      mutableBuiltins.web_search = async () => payload;
+      const response = await handleToolCallExecution(
+        {
+          object: "response",
+          output: [
+            {
+              type: "function_call",
+              call_id: "call_null_arguments",
+              name: OMNIROUTE_WEB_SEARCH_FALLBACK_TOOL_NAME,
+              arguments: "null",
+            },
+          ],
+        },
+        "gpt-4o",
+        { ...executionContext, builtinToolNames: ["web_search"] }
+      );
+      const call = response.output.find(
+        (item: Record<string, unknown>) => item.type === "web_search_call"
+      );
+      assert.equal(call.status, status);
+      assert.equal(call.action.query, "");
+      const part = response.output.at(-1).content[0];
+      assert.match(part.text, message);
+      assert.deepEqual(part.annotations, []);
+      assert.doesNotMatch(JSON.stringify(response), /private provider diagnostic/);
+    }
+  } finally {
+    mutableBuiltins.web_search = originalWebSearch;
+  }
+});
+
 test("a client function named like the hosted search is not intercepted without the builtin", async () => {
   const response = {
     object: "response",

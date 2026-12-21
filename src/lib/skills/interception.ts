@@ -299,6 +299,24 @@ interface ResponsesWebSearchSource {
   caption: string;
 }
 
+function toWebSearchSource(entry: unknown): ResponsesWebSearchSource | null {
+  if (!entry || typeof entry !== "object") return null;
+  const source = entry as Record<string, unknown>;
+  const url = source.url;
+  if (!validSearchResultUrl(url)) return null;
+  return {
+    type: "url",
+    url,
+    title: typeof source.title === "string" && source.title.trim() ? source.title : url,
+    caption:
+      typeof source.snippet === "string" && source.snippet
+        ? source.snippet
+        : typeof source.display_url === "string"
+          ? source.display_url
+          : "",
+  };
+}
+
 function webSearchSources(result: unknown): ResponsesWebSearchSource[] {
   const record = result && typeof result === "object" ? (result as Record<string, unknown>) : null;
   if (!record || record.success !== true || !Array.isArray(record.results)) return [];
@@ -306,22 +324,10 @@ function webSearchSources(result: unknown): ResponsesWebSearchSource[] {
   const sources: ResponsesWebSearchSource[] = [];
   const seen = new Set<string>();
   for (const entry of record.results) {
-    if (!entry || typeof entry !== "object") continue;
-    const source = entry as Record<string, unknown>;
-    const url = source.url;
-    if (!validSearchResultUrl(url) || seen.has(url)) continue;
-    seen.add(url);
-    sources.push({
-      type: "url",
-      url,
-      title: typeof source.title === "string" && source.title.trim() ? source.title : url,
-      caption:
-        typeof source.snippet === "string" && source.snippet
-          ? source.snippet
-          : typeof source.display_url === "string"
-            ? source.display_url
-            : "",
-    });
+    const source = toWebSearchSource(entry);
+    if (!source || seen.has(source.url)) continue;
+    seen.add(source.url);
+    sources.push(source);
   }
   return sources;
 }
@@ -347,7 +353,7 @@ export function buildWebSearchCallItem(
       query:
         typeof record.query === "string"
           ? record.query
-          : typeof call.arguments.query === "string"
+          : typeof call.arguments?.query === "string"
             ? call.arguments.query
             : "",
       sources: webSearchSources(result),
@@ -367,7 +373,7 @@ function buildResponsesWebSearchOutput(call: ToolCall, result: unknown): Record<
   const query =
     typeof record?.query === "string"
       ? record.query
-      : typeof call.arguments.query === "string"
+      : typeof call.arguments?.query === "string"
         ? call.arguments.query
         : "";
   const sources = webSearchSources(result);
