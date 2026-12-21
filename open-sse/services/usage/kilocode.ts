@@ -1,8 +1,9 @@
 /**
  * usage/kilocode.ts — Kilo Code balance + Kilo Pass + Coding Plans usage fetcher.
  *
- * Three independent upstream requests per usage fetch, all authenticated with the
- * existing kilocode OAuth access token (personal scope; no organization support):
+ * One balance request, one Kilo Pass request, one coding-plan list request and one
+ * usage request per queryable coding plan, all authenticated with the existing
+ * kilocode OAuth access token (personal scope; no organization support):
  * - GET {KILO_API_URL|https://api.kilo.ai}/api/profile/balance → personal USD balance
  * - GET {KILO_API_URL|https://api.kilo.ai}/api/trpc/kiloPass.getState?batch=1&input={"0":null}
  *   → Kilo Pass subscription state (official tRPC endpoint, Kilo-Org/kilocode contract)
@@ -29,6 +30,8 @@ const CODING_PLANS_USAGE_PATH = "/api/trpc/codingPlans.getUsage";
 
 const KILO_EDITOR_NAME = "OmniRoute";
 const FETCH_TIMEOUT_MS = 8_000;
+/** Coding plans are independent; cap concurrent usage calls for accounts with many plans. */
+const CODING_PLAN_USAGE_CONCURRENCY = 4;
 
 /** Fallback token for Kilo's anonymous freetier (registry anonymousApiKey).
  * Balance/pass endpoints require authenticated accounts, value rejected
@@ -189,11 +192,14 @@ export async function fetchKiloPassState(token: string): Promise<KiloPassState |
 }
 
 /** Parse the tRPC envelope to extract the data payload.
- * Handles both batched [{ result: { data } }] and unbatched { result: { data } } shapes. */
+ * Handles batched [{ result: { data } }], unbatched { result: { data } } and the
+ * superjson { result: { data: { json } } } envelope. */
 function extractTrpcData(value: unknown): unknown {
   const item = Array.isArray(value) ? value[0] : value;
   const result = toRecord(toRecord(item)?.result);
-  return result?.data ?? null;
+  const data = result?.data;
+  const json = toRecord(data)?.json;
+  return json !== undefined && json !== null ? json : (data ?? null);
 }
 
 function asString(value: unknown, fallback: string): string {
@@ -307,20 +313,21 @@ export async function fetchCodingPlanUsage(
   }
 }
 
-/** Fetch usage for all active coding plans that support usage querying.
- * Returns an array of CodingPlanUsage, one per plan with available data. */
+/** Fetch usage for all live coding plans that support usage querying, at most
+ * CODING_PLAN_USAGE_CONCURRENCY plans at a time. Returns one CodingPlanUsage per
+ * plan with available data. */
 export async function fetchAllCodingPlanUsage(token: string): Promise<CodingPlanUsage[]> {
   const subscriptions = await fetchCodingPlanSubscriptions(token);
   const queryable = subscriptions.filter((s) => s.canQueryUsage);
   if (queryable.length === 0) return [];
 
-  const results = await Promise.allSettled(
-    queryable.map((s) => fetchCodingPlanUsage(token, s.id, s.planName, s.providerName))
-  );
-
   const usage: CodingPlanUsage[] = [];
-  for (const r of results) {
-    if (r.status === "fulfilled" && r.value !== null) usage.push(r.value);
+  for (let index = 0; index < queryable.length; index += CODING_PLAN_USAGE_CONCURRENCY) {
+    const batch = queryable.slice(index, index + CODING_PLAN_USAGE_CONCURRENCY);
+    const batchUsage = await Promise.all(
+      batch.map((s) => fetchCodingPlanUsage(token, s.id, s.planName, s.providerName))
+    );
+    usage.push(...batchUsage.filter((value): value is CodingPlanUsage => value !== null));
   }
   return usage;
 }
@@ -454,8 +461,14 @@ async function fetchBalance(token: string): Promise<number> {
 
 /**
  * Build quota entries from coding plan usage windows.
- * Each window becomes a quota entry keyed as `codingPlan_<providerId>_<windowId>`.
- * Window IDs are dynamic (short_term, weekly, monthly, etc.) — no hardcoding.
+ * Each window becomes a quota entry keyed as
+ * `codingPlan_<providerName>_<subscriptionId>_<windowId>`, so two plans from the
+ * same provider never overwrite each other. Window IDs are dynamic
+ * (short_term, weekly, monthly, etc.) — no hardcoding.
+ *
+ * These rows are display-only: coding plans cover a subset of the provider's
+ * models, while the same kilocode connection also serves balance-paid traffic.
+ * A spent plan window must not mark the whole connection exhausted.
  * Display names use the period info (e.g. "5h", "1w", "1mo") when available.
  */
 export function buildCodingPlanUsageResult(usage: CodingPlanUsage[]): {
@@ -473,7 +486,9 @@ export function buildCodingPlanUsageResult(usage: CodingPlanUsage[]): {
   }
 
   for (const plan of usage) {
-    const prefix = `codingPlan_${plan.providerName.toLowerCase().replace(/[^a-z0-9]/g, "_")}`;
+    const providerKey = plan.providerName.toLowerCase().replace(/[^a-z0-9]/g, "_");
+    const subscriptionKey = plan.subscriptionId.toLowerCase().replace(/[^a-z0-9]/g, "_");
+    const prefix = `codingPlan_${providerKey}_${subscriptionKey}`;
     for (const window of plan.windows) {
       const key = `${prefix}_${window.id}`;
       const pct = window.remainingPercent;
@@ -484,6 +499,7 @@ export function buildCodingPlanUsageResult(usage: CodingPlanUsage[]): {
         remainingPercentage: pct,
         resetAt: window.resetsAt,
         unlimited: false,
+        displayOnly: true,
         fractionReported: true,
         displayName: `${plan.planName} (${periodLabel(window)})`,
       };

@@ -80,6 +80,27 @@ test("known percentages, bounded usage and explicit 429 exhaustion remain enforc
   assert.equal(cache.isQuotaExhaustedForRequest("real-429", "vertex"), false);
 });
 
+test("display-only rows never exhaust the connection", () => {
+  cache.setQuotaCache("kilo-plans", "kilocode", {
+    codingPlan_byteplus_sub_a_monthly: {
+      used: 100,
+      total: 100,
+      remaining: 0,
+      remainingPercentage: 0,
+      resetAt: null,
+      unlimited: false,
+      displayOnly: true,
+      fractionReported: true,
+    },
+  });
+  assert.equal(cache.isAccountQuotaExhausted("kilo-plans"), false);
+  assert.equal(cache.isQuotaExhaustedForRequest("kilo-plans", "kilocode"), false);
+  assert.equal(
+    cache.getQuotaCache("kilo-plans")?.quotas.codingPlan_byteplus_sub_a_monthly,
+    undefined
+  );
+});
+
 test("legacy Vertex spend-only snapshots never restore a false lockout", () => {
   for (const provider of ["vertex", "vertex-partner"]) {
     snapshots.saveQuotaSnapshot({
