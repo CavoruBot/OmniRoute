@@ -604,6 +604,23 @@ test("parseCodingPlanSubscriptions: filters to active only", () => {
   assert.equal(subs[1].canQueryUsage, false);
 });
 
+test("parseCodingPlanSubscriptions: keeps past_due plans and drops canceled ones", () => {
+  const data = [
+    {
+      result: {
+        data: [
+          { id: "sub-past-due", status: "past_due", canQueryUsage: true },
+          { id: "sub-canceled", status: "canceled", canQueryUsage: false },
+        ],
+      },
+    },
+  ];
+  const subs = parseCodingPlanSubscriptions(data);
+  assert.equal(subs.length, 1);
+  assert.equal(subs[0].id, "sub-past-due");
+  assert.equal(subs[0].status, "past_due");
+});
+
 test("parseCodingPlanSubscriptions: handles unbatched shape", () => {
   const unbatched = { result: { data: CODING_PLANS_LIST[0].result.data } };
   const subs = parseCodingPlanSubscriptions(unbatched);

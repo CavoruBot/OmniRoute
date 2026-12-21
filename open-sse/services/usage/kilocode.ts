@@ -40,6 +40,10 @@ const KILO_ANONYMOUS_TOKEN = "anonymous";
  * full records after cancellation too; only these statuses consume credits. */
 const KILO_PASS_LIVE_STATUSES = new Set(["active", "past_due", "trialing"]);
 
+/** Coding-plan statuses that still grant access. The cloud returns canceled
+ * records too; mirrors the official CodingPlanSubscription status enum. */
+const CODING_PLAN_LIVE_STATUSES = new Set(["active", "past_due"]);
+
 /** Kilo Pass subscription state (mirrors official Kilo-Org/kilocode KiloPassState). */
 export interface KiloPassState {
   currentPeriodBaseCreditsUsd: number;
@@ -192,8 +196,16 @@ function extractTrpcData(value: unknown): unknown {
   return result?.data ?? null;
 }
 
+function asString(value: unknown, fallback: string): string {
+  return typeof value === "string" ? value : fallback;
+}
+
+function asNullableString(value: unknown): string | null {
+  return typeof value === "string" ? value : null;
+}
+
 /** Parse coding plan subscriptions from the tRPC response.
- * Returns only active subscriptions that support usage querying. */
+ * Returns only live subscriptions that support usage querying. */
 export function parseCodingPlanSubscriptions(value: unknown): CodingPlanSubscription[] {
   const data = extractTrpcData(value);
   if (!Array.isArray(data)) return [];
@@ -202,16 +214,16 @@ export function parseCodingPlanSubscriptions(value: unknown): CodingPlanSubscrip
   for (const entry of data) {
     const sub = toRecord(entry);
     if (typeof sub.id !== "string" || !sub.id) continue;
-    if (sub.status !== "active") continue;
+    if (typeof sub.status !== "string" || !CODING_PLAN_LIVE_STATUSES.has(sub.status)) continue;
     subscriptions.push({
       id: sub.id,
-      planId: typeof sub.planId === "string" ? sub.planId : "",
-      planName: typeof sub.planName === "string" ? sub.planName : "Coding Plan",
-      providerId: typeof sub.providerId === "string" ? sub.providerId : "",
-      providerName: typeof sub.providerName === "string" ? sub.providerName : "",
-      status: typeof sub.status === "string" ? sub.status : "unknown",
+      planId: asString(sub.planId, ""),
+      planName: asString(sub.planName, "Coding Plan"),
+      providerId: asString(sub.providerId, ""),
+      providerName: asString(sub.providerName, ""),
+      status: sub.status,
       canQueryUsage: sub.canQueryUsage === true,
-      currentPeriodEnd: typeof sub.currentPeriodEnd === "string" ? sub.currentPeriodEnd : null,
+      currentPeriodEnd: asNullableString(sub.currentPeriodEnd),
     });
   }
   return subscriptions;
@@ -484,6 +496,10 @@ export function buildCodingPlanUsageResult(usage: CodingPlanUsage[]): {
   };
 }
 
+function settledValue<T>(result: PromiseSettledResult<T>): T | null {
+  return result.status === "fulfilled" ? result.value : null;
+}
+
 /** Fetch and normalize Kilo Code balance + Kilo Pass usage for connection. */
 export async function getKilocodeUsage(
   _connectionId: string | undefined,
@@ -519,9 +535,9 @@ export async function getKilocodeUsage(
     fetchAllCodingPlanUsage(token),
   ]);
 
-  const balance = balanceSettled.status === "fulfilled" ? balanceSettled.value : null;
-  const pass = passSettled.status === "fulfilled" ? passSettled.value : null;
-  const codingPlans = codingPlansSettled.status === "fulfilled" ? codingPlansSettled.value : [];
+  const balance = settledValue(balanceSettled);
+  const pass = settledValue(passSettled);
+  const codingPlans = settledValue(codingPlansSettled) ?? [];
 
   const quotas: Record<string, UsageQuota> = {};
   if (balance !== null) Object.assign(quotas, buildKilocodeUsageResult(balance).quotas);
