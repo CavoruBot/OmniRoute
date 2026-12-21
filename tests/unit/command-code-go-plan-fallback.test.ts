@@ -11,7 +11,7 @@ const h = await createChatPipelineHarness("cc-go-plan-fallback");
 const providersDb = await import("../../src/lib/db/providers.ts");
 const { getCircuitBreaker } = await import("../../src/shared/utils/circuitBreaker.ts");
 
-const MODEL = "command-code/deepseek/deepseek-v4-flash";
+const MODEL = "command-code/deepseek/deepseek-v4.1-flash";
 const GO_PLAN_403 =
   "This method is not allowed. The $1 Go plan can only be used in the Command Code harness: the Command Code CLI, the desktop app and the VS Code extension.";
 
