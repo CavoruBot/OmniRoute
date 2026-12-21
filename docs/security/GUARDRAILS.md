@@ -174,30 +174,13 @@ the "unset" default.
 #### Describe cache (`modalityBridge/bridgeCache.ts`)
 
 In-memory LRU + TTL cache for describe outputs, shared process-wide.
-The vision key hashes the serialized image reference, base prompt, and
-configured bridge model. It does not include the task-aware prompt or the
-model that actually answered, which can differ after a fallback. Failed
-descriptions are never cached.
-
-A model name without a provider prefix that resolves to a concrete destination
-uses a separate, account-scoped cache when it needs captioning. Reuse requires
-the same embedded image and effective prompt, an authenticated direct API key
-with one verified API-key connection, and a successful internal describe
-response that identifies that connection and model. On the first-party loopback
-an unrestricted key can reuse a caption only if the existing route has exactly
-one usable connection. The default direct OpenAI route can also reuse a caption
-for an unrestricted authenticated key when the configured primary model answers
-at the standard OpenAI endpoint without a redirect. This entry is isolated by
-caller and operator provider credential, so rotating the credential invalidates
-reuse. Neither path shares captions across accounts or API keys. Anonymous
-requests do not reuse captions for these aliases.
-
-Without that proof the bridge describes the image again instead of using the
-shared cache described above. Fallback and unverified responses do not populate
-the scoped cache. Remote images and changed effective prompts do not reuse
-captions from this cache.
-
-Settings:
+Key = `sha256` of the JSON-serialized content reference, base prompt, configured
+bridge model and the constant `kind` (`media-frame`). The prompt component is
+the **base** bridge prompt, not the task-aware composed prompt, so an unchanged
+history image still hits after a new follow-up. The model component is the
+**configured** bridge model, not the model that actually answered —
+`callVisionModel` may fall back internally, and keying per attempt would
+fragment the cache. Failed describes are never cached. Settings:
 
 | Key                             | Default | Range   |
 | ------------------------------- | ------- | ------- |
