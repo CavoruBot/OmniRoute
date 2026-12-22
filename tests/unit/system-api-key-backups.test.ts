@@ -28,7 +28,9 @@ const { openDatabaseAsync } = await import("@/lib/db/adapters/driverFactory");
 const { createApiKey, createSystemApiKey, resolveSystemApiKey } = await import("@/lib/db/apiKeys");
 const { backfillApiKeySecretsAtRest, decryptApiKeySecret } =
   await import("@/lib/db/apiKeys/secretAtRest");
-const { backupDbFileAwaited, SCRUBBED_SYSTEM_API_KEY_MARKER } = await import("@/lib/db/backup");
+const { backupDbFileAwaited } = await import("@/lib/db/backup");
+const { SCRUBBED_SYSTEM_API_KEY_MARKER, tryAcquireExportCopySlot } =
+  await import("@/lib/db/exportCopyRunner");
 const { updateSettings } = await import("@/lib/db/settings");
 const { getCallLogsDir } = await import("@/lib/usage/callLogArtifacts");
 const { runAuthzPipeline } = await import("@/server/authz/pipeline");
@@ -280,6 +282,27 @@ for (const encrypted of [false, true]) {
         assert.equal(fs.existsSync(tmpDir), false, "staging directory was removed");
       });
     }
+
+    test("concurrent exports get 429 while a copy worker slot is held", async () => {
+      const release = tryAcquireExportCopySlot();
+      assert.ok(release, "the export copy slot starts free");
+      try {
+        for (const [action, handler] of [
+          ["export", sqliteExport.GET],
+          ["exportAll", fullExport.GET],
+        ] as const) {
+          const response = await handler(await operator(action));
+          assert.equal(response.status, 429, `${action} must refuse a second export`);
+          assert.equal(response.headers.get("retry-after"), "60");
+        }
+      } finally {
+        release();
+      }
+
+      const after = await sqliteExport.GET(await operator("export"));
+      assert.equal(after.status, 200);
+      await after.body?.cancel();
+    });
 
     test("both downloads can be imported without restoring usable system credentials", async (t) => {
       const response = await sqliteExport.GET(await operator("export"));
