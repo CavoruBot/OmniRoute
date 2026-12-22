@@ -10,6 +10,12 @@ import assert from "node:assert/strict";
 const { convertGeminiToInternal } =
   await import("../../src/app/api/v1beta/models/[...path]/convertGeminiToInternal.ts");
 const { translateRequest } = await import("../../open-sse/translator/index.ts");
+const { filterToOpenAIFormat } = await import("../../open-sse/translator/helpers/openaiHelper.ts");
+const { NON_ANTHROPIC_THINKING_PLACEHOLDER } =
+  await import("../../open-sse/utils/reasoningPlaceholder.ts");
+const { resetDbInstance } = await import("../../src/lib/db/core.ts");
+
+test.after(() => resetDbInstance());
 
 function convert(modelParts: Array<Record<string, unknown>>) {
   const { messages } = convertGeminiToInternal(
@@ -83,4 +89,111 @@ test("v1beta thought-only model turn survives translation for a reasoning-replay
   );
   assert.equal(messages[1].content, "");
   assert.equal(messages[1].reasoning_content, "Only thinking.");
+});
+
+test("filterToOpenAIFormat keeps a thinking-only assistant turn with an empty string content", () => {
+  const body = filterToOpenAIFormat(
+    {
+      messages: [
+        { role: "user", content: "question" },
+        { role: "assistant", content: [{ type: "thinking", thinking: "Only thinking." }] },
+        { role: "user", content: "go on" },
+      ],
+    },
+    { preserveReasoningContent: true }
+  );
+
+  assert.deepEqual(body.messages[1], {
+    role: "assistant",
+    content: "",
+    reasoning_content: "Only thinking.",
+  });
+});
+
+test("filterToOpenAIFormat keeps an empty-text-only assistant turn with an empty string content", () => {
+  const body = filterToOpenAIFormat(
+    {
+      messages: [
+        { role: "user", content: "question" },
+        {
+          role: "assistant",
+          content: [{ type: "text", text: "" }],
+          reasoning_content: "Real reasoning.",
+        },
+      ],
+    },
+    { preserveReasoningContent: true }
+  );
+
+  assert.deepEqual(body.messages[1], {
+    role: "assistant",
+    content: "",
+    reasoning_content: "Real reasoning.",
+  });
+});
+
+test("filterToOpenAIFormat drops a turn whose only reasoning_content is the internal placeholder", () => {
+  const body = filterToOpenAIFormat(
+    {
+      messages: [
+        { role: "user", content: "question" },
+        {
+          role: "assistant",
+          content: "",
+          reasoning_content: NON_ANTHROPIC_THINKING_PLACEHOLDER,
+        },
+        { role: "user", content: "go on" },
+      ],
+    },
+    { preserveReasoningContent: true }
+  );
+
+  assert.deepEqual(
+    body.messages.map((m: { role: string }) => m.role),
+    ["user", "user"]
+  );
+});
+
+test("translateRequest drops a placeholder-only assistant turn for a reasoning-replay target", () => {
+  const { messages } = translateRequest(
+    "openai",
+    "openai",
+    "deepseek-v4-pro",
+    {
+      messages: [
+        { role: "user", content: "question" },
+        { role: "assistant", content: "", reasoning_content: NON_ANTHROPIC_THINKING_PLACEHOLDER },
+        { role: "user", content: "go on" },
+      ],
+    },
+    false,
+    null,
+    "deepseek"
+  );
+
+  assert.deepEqual(
+    messages.map((m: { role: string }) => m.role),
+    ["user", "user"]
+  );
+});
+
+test("v1beta thought-only model turn is dropped for an OpenAI target that does not replay reasoning", () => {
+  const body = convertGeminiToInternal(
+    {
+      contents: [
+        { role: "user", parts: [{ text: "question" }] },
+        { role: "model", parts: [{ text: "Only thinking.", thought: true }] },
+        { role: "user", parts: [{ text: "go on" }] },
+      ],
+    },
+    "gpt-4o",
+    false
+  );
+
+  const { messages } = translateRequest("openai", "openai", "gpt-4o", body, false, null, "openai");
+
+  assert.deepEqual(
+    messages.map((m: { role: string }) => m.role),
+    ["user", "user"]
+  );
 });

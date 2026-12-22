@@ -3,6 +3,7 @@
 import { geminiFunctionParameters } from "./geminiFunctionParameters.ts";
 import { foldMaxOutputTokensIntoMaxTokens } from "./outputLimitFields.ts";
 import { normalizeToolSchemaTypes } from "./toolSchemaTypeNormalizer.ts";
+import { isInternalReasoningPlaceholder } from "../../utils/reasoningPlaceholder.ts";
 
 // Valid OpenAI content block types
 // `input_audio` / `audio_url` ported from upstream decolua/9router#913 so audio
@@ -73,6 +74,27 @@ export interface FilterToOpenAIFormatOptions {
 
 function hasToolCalls(msg: { tool_calls?: unknown }): boolean {
   return Array.isArray(msg.tool_calls) && msg.tool_calls.length > 0;
+}
+
+function hasReplayableReasoning(msg: { reasoning_content?: unknown }): boolean {
+  return (
+    typeof msg.reasoning_content === "string" &&
+    msg.reasoning_content.trim().length > 0 &&
+    !isInternalReasoningPlaceholder(msg.reasoning_content)
+  );
+}
+
+/** Content with no visible text: a blank string or an array of blank text parts only. */
+function hasOnlyBlankTextContent(content: unknown): boolean {
+  if (typeof content === "string") return content.trim().length === 0;
+  if (!Array.isArray(content)) return false;
+  return content.every(
+    (part) =>
+      !!part &&
+      typeof part === "object" &&
+      (part as { type?: unknown }).type === "text" &&
+      !String((part as { text?: unknown }).text ?? "").trim()
+  );
 }
 
 /** Normalize cross-provider history while preserving supported OpenAI media parts. */
@@ -307,7 +329,12 @@ export function filterToOpenAIFormat(body, opts: FilterToOpenAIFormatOptions = {
     // prefix is valid when `name` supplies the constrained value.
     if (msg.role === "assistant" && msg.partial === true) return true;
     // A reasoning-only turn is still a turn for a target that replays reasoning.
-    if (preserveReasoningContent && msg.role === "assistant" && msg.reasoning_content?.trim?.()) {
+    // The internal placeholder is removed later, which would leave an assistant
+    // turn with empty content and no reasoning (upstreams reject that).
+    if (preserveReasoningContent && msg.role === "assistant" && hasReplayableReasoning(msg)) {
+      // A blank text part is rejected on a turn without tool calls (Moonshot 400);
+      // an empty string next to real reasoning_content is accepted.
+      if (hasOnlyBlankTextContent(msg.content)) msg.content = "";
       return true;
     }
 
