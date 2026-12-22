@@ -9,7 +9,7 @@ const { cleanupCallLogArtifactsOverByteBudget, rotateCallLogs } =
 const { getCallLogMaxTotalBytes } = await import("../../src/lib/logEnv.ts");
 
 const { callLogsDirectory, buildCallLogId, buildRelativePaths } = fixture;
-const DEFAULT_BUDGET_BYTES = 2048 * 1024 * 1024;
+const DEFAULT_BUDGET_BYTES = 0;
 const MEBIBYTE = 1024 * 1024;
 const REJECTED_VALUES = [
   "0.5",
@@ -83,6 +83,13 @@ test("rejects a disabled, negative or non-finite budget without removing anythin
   assert.equal(fixture.countReferencedCallLogs(), 3);
 });
 
+test("rotation leaves artifacts alone when CALL_LOG_MAX_TOTAL_MB is unset", () => {
+  seed(5, MEBIBYTE);
+  assert.equal(getCallLogMaxTotalBytes(), 0);
+  rotateCallLogs();
+  assert.equal(fixture.countReferencedCallLogs(), 5);
+});
+
 test("rotation leaves artifacts alone when CALL_LOG_MAX_TOTAL_MB is 0", () => {
   seed(5, MEBIBYTE);
   process.env.CALL_LOG_MAX_TOTAL_MB = "0";
@@ -97,7 +104,7 @@ test("rotation enforces the configured CALL_LOG_MAX_TOTAL_MB", () => {
   assert.equal(fixture.countReferencedCallLogs(), 2);
 });
 
-test("CALL_LOG_MAX_TOTAL_MB falls back to 2048 MiB unless it is whole digits", () => {
+test("CALL_LOG_MAX_TOTAL_MB stays off unless it is whole digits", () => {
   assert.equal(getCallLogMaxTotalBytes(), DEFAULT_BUDGET_BYTES);
   for (const rejectedValue of REJECTED_VALUES) {
     process.env.CALL_LOG_MAX_TOTAL_MB = rejectedValue;

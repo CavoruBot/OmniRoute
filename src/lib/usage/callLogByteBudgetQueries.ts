@@ -8,7 +8,10 @@ import {
 } from "./callLogByteBudgetTypes";
 import { hasClearedRows } from "./callLogByteBudgetPredicates";
 
-const SUM_ARTIFACT_BYTES_SQL = `SELECT COALESCE(SUM(artifact_size_bytes), 0) AS totalBytes,
+// TOTAL() aggregates in REAL and never raises SQLite's integer-overflow error, so an
+// oversized recorded total reaches the safe-integer schema (callLogByteBudgetTypes.ts)
+// and fails closed.
+const SUM_ARTIFACT_BYTES_SQL = `SELECT TOTAL(artifact_size_bytes) AS totalBytes,
     COALESCE(SUM(CASE
       WHEN artifact_size_bytes IS NOT NULL
         AND (typeof(artifact_size_bytes) != 'integer' OR artifact_size_bytes < 0)

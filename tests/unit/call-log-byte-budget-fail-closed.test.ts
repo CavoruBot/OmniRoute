@@ -19,6 +19,9 @@ const BUDGET_BYTES = 1;
 const POSITIVE_SIZE_BYTES = 200;
 const NEGATIVE_SIZE_BYTES = -100;
 const MASKED_TOTAL_BUDGET_BYTES = 100;
+// Two recorded sizes at INT64_MAX make the signed 64-bit SUM overflow. The literal
+// is spliced into SQL because a JS number above MAX_SAFE_INTEGER loses precision.
+const INT64_MAX_SIZE = "9223372036854775807";
 
 function seedRowsWithInvalidOldestSize(): void {
   fixture.seedCallLogArtifacts({
@@ -66,6 +69,18 @@ test.beforeEach(fixture.resetByteBudgetTestEnvironment);
 
 test.after(fixture.cleanupByteBudgetTestEnvironment);
 
+function seedRowsWithOverflowingSizes(): void {
+  fixture.seedCallLogArtifacts({
+    relativePaths: buildRelativePaths(2),
+    sizeBytes: POSITIVE_SIZE_BYTES,
+    shouldWriteFiles: true,
+  });
+  fixture.core
+    .getDbInstance()
+    .prepare(`UPDATE call_logs SET artifact_size_bytes = ${INT64_MAX_SIZE} WHERE id IN (?, ?)`)
+    .run(buildCallLogId(0), buildCallLogId(1));
+}
+
 test("an invalid recorded size fails closed with ZodError instead of returning 0", () => {
   seedRowsWithInvalidOldestSize();
   assert.throws(pruneOverBudget, ZodError);
@@ -83,6 +98,12 @@ test("a negative recorded size cannot mask the total and fails closed", () => {
     .prepare("UPDATE call_logs SET artifact_size_bytes = ? WHERE id = ?")
     .run(NEGATIVE_SIZE_BYTES, buildCallLogId(1));
   assert.throws(pruneMaskedNegativeTotal, ZodError);
+  assert.equal(fixture.countReferencedCallLogs(), 2);
+});
+
+test("recorded sizes whose SUM overflows 64-bit fail closed with ZodError", () => {
+  seedRowsWithOverflowingSizes();
+  assert.throws(pruneOverBudget, ZodError);
   assert.equal(fixture.countReferencedCallLogs(), 2);
 });
 
