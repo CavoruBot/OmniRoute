@@ -5,7 +5,7 @@ import {
 } from "../translator/helpers/toolCallShim.ts";
 import { FORMATS } from "../translator/formats.ts";
 import { MalformedToolCallArgumentsError } from "./chatCore/malformedToolCallArguments.ts";
-import { cacheCreationFields } from "../utils/cacheWriteUsage.ts";
+import { cacheCreationFields, readCacheWriteUsage } from "../utils/cacheWriteUsage.ts";
 import { readCacheReadCounter } from "../utils/usageEvidence.ts";
 import { readChatCacheReadCounter } from "../translator/helpers/chatCacheRead.ts";
 import {
@@ -978,13 +978,17 @@ function convertOpenAINonStreamingToClaude(
   const outputTokens = toFiniteNumber(usageSrc.completion_tokens ?? usageSrc.output_tokens, 0);
 
   const promptDetails = toRecord(usageSrc.prompt_tokens_details);
+  const inputDetails = toRecord(usageSrc.input_tokens_details);
   const reportedCacheReadTokens = readChatCacheReadCounter(usageSrc);
   const cachedTokens = Math.max(0, Math.min(promptTokens, reportedCacheReadTokens ?? 0));
   // Same rule as openai-to-claude.ts trackUsageFromChunk: a cache write reported outside the
   // prompt (cache_creation_in_prompt === false) is not part of prompt_tokens, so it is neither
   // bounded by it nor subtracted from it. A write inside the prompt cannot exceed the uncached part.
-  const writeInPrompt = promptDetails.cache_creation_in_prompt !== false;
-  const reportedCacheCreation = toFiniteNumber(promptDetails.cache_creation_tokens, 0);
+  const writeInPrompt =
+    (promptDetails.cache_creation_in_prompt ?? inputDetails.cache_creation_in_prompt) !== false;
+  const reportedCacheCreation = isTopLevelCacheWriteOnly(usageSrc)
+    ? 0
+    : (readCacheWriteUsage(usageSrc).total ?? 0);
   const cacheCreationTokens = Math.max(
     0,
     writeInPrompt
@@ -996,8 +1000,14 @@ function convertOpenAINonStreamingToClaude(
     promptTokens - cachedTokens - (writeInPrompt ? cacheCreationTokens : 0)
   );
 
+  const creationFields = cacheCreationFields(usageSrc);
+  if (cacheCreationTokens !== reportedCacheCreation) {
+    // The clipped total no longer matches the provider's tier split.
+    delete creationFields.cache_creation;
+    delete creationFields.cache_creation_input_tokens;
+  }
   const usage: JsonRecord = {
-    ...cacheCreationFields(usageSrc),
+    ...creationFields,
     input_tokens: inputTokens,
     output_tokens: outputTokens,
   };

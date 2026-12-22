@@ -1,0 +1,1 @@
+- **fix(translator):** Subtract Responses-style cache creation details from non-streaming Claude `input_tokens`.

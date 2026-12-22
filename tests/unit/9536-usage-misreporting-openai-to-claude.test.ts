@@ -189,10 +189,12 @@ describe("OpenAI->Claude (non-streaming): Responses-style usage names", () => {
     usage,
   });
   const usageOf = (usage: Record<string, unknown>) =>
-    (translateNonStreamingResponse(body(usage), FORMATS.OPENAI, FORMATS.CLAUDE) as Record<
-      string,
-      unknown
-    >).usage as Record<string, unknown>;
+    (
+      translateNonStreamingResponse(body(usage), FORMATS.OPENAI, FORMATS.CLAUDE) as Record<
+        string,
+        unknown
+      >
+    ).usage as Record<string, unknown>;
 
   it("reads input_tokens and output_tokens when the Chat names are absent", () => {
     const usage = usageOf({ input_tokens: 120, output_tokens: 45, total_tokens: 165 });
@@ -219,6 +221,82 @@ describe("OpenAI->Claude (non-streaming): Responses-style usage names", () => {
     });
     assert.equal(usage.input_tokens, 50);
     assert.equal(usage.output_tokens, 10);
+  });
+
+  it("subtracts input_tokens_details cache creation from input_tokens", () => {
+    const usage = usageOf({
+      input_tokens: 120,
+      input_tokens_details: {
+        cached_tokens: 20,
+        cache_creation_tokens: 30,
+        cache_creation: { ephemeral_5m_input_tokens: 20, ephemeral_1h_input_tokens: 10 },
+      },
+      output_tokens: 45,
+    });
+    assert.equal(usage.input_tokens, 70);
+    assert.equal(usage.output_tokens, 45);
+    assert.equal(usage.cache_read_input_tokens, 20);
+    assert.equal(usage.cache_creation_input_tokens, 30);
+  });
+
+  it("keeps cache creation reported outside the prompt out of input_tokens", () => {
+    const usage = usageOf({
+      input_tokens: 120,
+      input_tokens_details: {
+        cached_tokens: 20,
+        cache_creation_tokens: 30,
+        cache_creation_in_prompt: false,
+      },
+      output_tokens: 45,
+    });
+    assert.equal(usage.input_tokens, 100);
+    assert.equal(usage.cache_creation_input_tokens, 30);
+  });
+
+  it("drops clipped cache creation details and total", () => {
+    const usage = usageOf({
+      input_tokens: 40,
+      input_tokens_details: {
+        cached_tokens: 40,
+        cache_creation_tokens: 30,
+        cache_creation: { ephemeral_5m_input_tokens: 20, ephemeral_1h_input_tokens: 10 },
+      },
+      output_tokens: 5,
+    });
+    assert.equal(usage.input_tokens, 0);
+    assert.equal(usage.output_tokens, 5);
+    assert.equal(usage.cache_read_input_tokens, 40);
+    assert.equal(usage.cache_creation_input_tokens, undefined);
+    assert.equal(usage.cache_creation, undefined);
+  });
+
+  it("prefers prompt_tokens_details cache-creation details in mixed usage", () => {
+    const usage = usageOf({
+      input_tokens: 120,
+      prompt_tokens_details: {
+        cache_creation_tokens: 30,
+        cache_creation_in_prompt: true,
+      },
+      input_tokens_details: {
+        cached_tokens: 20,
+        cache_creation_tokens: 50,
+        cache_creation_in_prompt: false,
+      },
+      output_tokens: 45,
+    });
+    assert.equal(usage.input_tokens, 70);
+    assert.equal(usage.cache_read_input_tokens, 20);
+    assert.equal(usage.cache_creation_input_tokens, 30);
+  });
+
+  it("leaves an unmarked top-level cache_write_tokens alias unsubtracted", () => {
+    const usage = usageOf({
+      input_tokens: 120,
+      output_tokens: 45,
+      cache_write_tokens: 200,
+    });
+    assert.equal(usage.input_tokens, 120);
+    assert.equal(usage.cache_creation_input_tokens, undefined);
   });
 
   it("counts zero when neither name is reported", () => {
