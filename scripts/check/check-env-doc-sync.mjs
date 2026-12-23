@@ -39,6 +39,9 @@ const IGNORE_FROM_CODE = new Set([
   "PATH",
   "HOME",
   "USER",
+  // Windows account-name env var consulted by bin/os-user-info-fallback.mjs
+  // when the native os.userInfo() probe fails (#23822).
+  "USERNAME",
   "LOGNAME",
   "XDG_CURRENT_DESKTOP",
   "PWD",
