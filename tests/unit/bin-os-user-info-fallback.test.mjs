@@ -80,4 +80,36 @@ describe("bin/os-user-info-fallback.mjs", () => {
       os.userInfo = originalUserInfo;
     }
   });
+
+  it("does not throw from homedir when os.homedir() also fails", () => {
+    const originalUserInfo = os.userInfo;
+    const originalHomedir = os.homedir;
+    const originalHome = process.env.HOME;
+    const originalUserProfile = process.env.USERPROFILE;
+    try {
+      os.userInfo = () => {
+        throw new Error("uv_os_get_passwd ENOMEM");
+      };
+      os.homedir = () => {
+        throw new Error("uv_os_get_passwd ENOMEM");
+      };
+      process.env.HOME = "/home/fallback";
+      delete process.env.USERPROFILE;
+
+      const result = installOsUserInfoFallback();
+
+      assert.equal(result.patched, true);
+      assert.equal(os.userInfo().homedir, "/home/fallback");
+      const buffered = os.userInfo({ encoding: "buffer" });
+      assert.ok(Buffer.isBuffer(buffered.homedir));
+      assert.equal(buffered.homedir.toString("utf8"), "/home/fallback");
+    } finally {
+      os.userInfo = originalUserInfo;
+      os.homedir = originalHomedir;
+      if (originalHome === undefined) delete process.env.HOME;
+      else process.env.HOME = originalHome;
+      if (originalUserProfile === undefined) delete process.env.USERPROFILE;
+      else process.env.USERPROFILE = originalUserProfile;
+    }
+  });
 });
