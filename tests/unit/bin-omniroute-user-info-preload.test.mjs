@@ -36,7 +36,9 @@ describe("bin/omniroute.mjs os.userInfo fallback wiring", () => {
           cwd: tmp,
           env: {
             ...process.env,
-            NODE_OPTIONS: `--require ${preloadPath}`,
+            NODE_OPTIONS: [process.env.NODE_OPTIONS, `--require ${preloadPath}`]
+              .filter(Boolean)
+              .join(" "),
             DATA_DIR: tmp,
             OMNIROUTE_NO_UPDATE_NOTIFIER: "1",
             CI: "1",
