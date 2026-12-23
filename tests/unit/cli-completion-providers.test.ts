@@ -13,7 +13,8 @@ process.env.DATA_DIR = dataDir;
 const providersRoute = await import("../../src/app/api/providers/route.ts");
 const { createProviderConnection } = await import("../../src/lib/db/providers.ts");
 const { resetDbInstance } = await import("../../src/lib/db/core.ts");
-const { registerCompletion } = await import("../../bin/cli/commands/completion.mjs");
+const { registerCompletion, runCompletionCommand } =
+  await import("../../bin/cli/commands/completion.mjs");
 
 settleConnectionFollowUpsAfterEachTest();
 
@@ -44,4 +45,24 @@ test("completion refresh caches each configured provider id once", async (t) => 
 
   const cache = JSON.parse(fs.readFileSync(path.join(dataDir, "completion-cache.json"), "utf8"));
   assert.deepEqual(cache.providers.sort(), ["anthropic", "openai"]);
+});
+
+test("zsh provider completion omits family ids for providers test", async () => {
+  const chunks: string[] = [];
+  const originalWrite = process.stdout.write;
+  process.stdout.write = ((chunk: unknown) => {
+    if (typeof chunk === "string") chunks.push(chunk);
+    return true;
+  }) as typeof process.stdout.write;
+  try {
+    assert.equal(await runCompletionCommand("zsh"), 0);
+  } finally {
+    process.stdout.write = originalWrite;
+  }
+  const script = chunks.join("");
+  assert.match(
+    script,
+    /providers\|keys\)[\s\S]*?add\|remove\)[\s\S]*?_omniroute_get_cache providers[\s\S]*?_describe 'provider' providers/
+  );
+  assert.doesNotMatch(script, /providers\|keys\)[\s\S]*?add\|remove\|test\)/);
 });
