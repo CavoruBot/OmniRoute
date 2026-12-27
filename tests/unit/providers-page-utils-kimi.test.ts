@@ -93,11 +93,13 @@ test("filterConfiguredProviderEntries surfaces Kimi first within a mixed categor
   ];
 
   // No filters applied (showConfiguredOnly=false) — pure ordering behavior.
+  // Within the non-featured group, configured providers (claude, total: 1)
+  // come before unconfigured ones (amazon-q, total: 0).
   const visible = providerPageUtils.filterConfiguredProviderEntries(entries, false);
   assert.deepEqual(
     visible.map((e) => e.providerId),
-    ["kimi-coding", "amazon-q", "claude"],
-    "kimi-coding is pinned first even though 'Amazon Q' and 'Claude' sort earlier alphabetically"
+    ["kimi-coding", "claude", "amazon-q"],
+    "kimi-coding is pinned first (featured), then configured claude before unconfigured amazon-q"
   );
 });
 
