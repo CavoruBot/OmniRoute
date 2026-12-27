@@ -15,6 +15,7 @@ const HAIKU = "claude-haiku-5-5";
 const SONNET = "claude-sonnet-5";
 const SONNET_5_5 = "claude-sonnet-5-5";
 const GPT = "gpt-6.2-sol";
+const ASTRA = "gpt-6.2-astra";
 const GEMINI = "gemini-3.1-pro-preview";
 
 function toTarget(name: string) {
@@ -203,6 +204,37 @@ test("a model known to be too small for the request is not moved", async () => {
   const usual = [`openai-a ${GPT}`, "zenmux-a claude-sonnet-4.5"]; // takes 200,000 tokens
   assert.deepEqual(await order(usual), [...usual].reverse());
   assert.deepEqual(await order(usual, { body: { max_tokens: 250_000 } }), usual);
+});
+
+test("transparent context lets a preferred Codex model ignore its catalog window", async () => {
+  const { withNativeCodexComboContext } =
+    await import("../../open-sse/services/combo/nativeCodexContext.ts");
+  const usual = [`claude-a ${SONNET}`, `codex-a ${ASTRA}`];
+  const options = { family: "gpt", body: { max_tokens: 300_000 } };
+  const previous = process.env.NATIVE_CODEX_TRANSPARENT_CONTEXT_ENABLED;
+  const previousCompaction = process.env.NATIVE_CODEX_REACTIVE_COMPACTION_ENABLED;
+  const comboOptions = {
+    body: { messages: [{ role: "user", content: "hi" }] },
+    combo: { name: "auto", models: [] },
+    handleSingleModel: async () => new Response(null),
+    log: { debug() {}, info() {}, warn() {}, error() {} },
+    clientManagedResponsesContext: true,
+  };
+  delete process.env.NATIVE_CODEX_TRANSPARENT_CONTEXT_ENABLED;
+  delete process.env.NATIVE_CODEX_REACTIVE_COMPACTION_ENABLED;
+  try {
+    const optionOff = await withNativeCodexComboContext(comboOptions, () => order(usual, options));
+    assert.deepEqual(optionOff, usual);
+    process.env.NATIVE_CODEX_TRANSPARENT_CONTEXT_ENABLED = "true";
+    const reordered = await withNativeCodexComboContext(comboOptions, () => order(usual, options));
+    assert.deepEqual(reordered, [usual[1], usual[0]]);
+  } finally {
+    if (previous === undefined) delete process.env.NATIVE_CODEX_TRANSPARENT_CONTEXT_ENABLED;
+    else process.env.NATIVE_CODEX_TRANSPARENT_CONTEXT_ENABLED = previous;
+    if (previousCompaction === undefined)
+      delete process.env.NATIVE_CODEX_REACTIVE_COMPACTION_ENABLED;
+    else process.env.NATIVE_CODEX_REACTIVE_COMPACTION_ENABLED = previousCompaction;
+  }
 });
 
 // Each of these is at the end of the usual order, and a try of the family does not change why.

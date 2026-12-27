@@ -6,6 +6,7 @@ import {
   isVisionIncompatibleTarget,
 } from "./comboStructure.ts";
 import { evaluateContextLimit } from "./contextOverrideGate.ts";
+import { deferCodexCatalogFit } from "./nativeCodexContext.ts";
 import { preferSessionAccountTarget } from "./sessionAccountContinuity.ts";
 import type { ComboLike, ComboRelayOptions, ResolvedComboTarget } from "./types.ts";
 
@@ -32,6 +33,7 @@ function movableFor({ body, primaryTierKeys }: FamilyRequest) {
     const { executionKey, provider, modelStr: model } = target;
     if (!primaryTierKeys?.has(executionKey)) return false;
     if (isVisionIncompatibleTarget(target, requirements)) return false;
+    if (deferCodexCatalogFit(target)) return true;
     const capabilities = getResolvedModelCapabilities({ provider, model });
     return evaluateContextLimit(capabilities, requirements, model) !== false;
   };
