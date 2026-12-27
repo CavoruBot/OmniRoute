@@ -356,9 +356,10 @@ export function sortProviderEntriesByName<TProvider>(
  * influence routing/fallback order, only how the dashboard's provider category
  * grids are sorted.
  *
- * Within each featured/unranked partition, configured providers (stats.total > 0)
- * are shown before unconfigured ones so the operator's active connections stay at
- * the top of each category grid (#configured-first).
+ * Within the unranked partition, configured providers (stats.total > 0) are shown
+ * before unconfigured ones so the operator's active connections stay at the top
+ * of each category grid (#configured-first). The featured group keeps its fixed
+ * rank order regardless of connection state.
  */
 export function sortProviderEntriesFeaturedFirst<TProvider>(
   entries: ProviderEntry<TProvider>[]
@@ -388,7 +389,7 @@ export function sortProviderEntriesFeaturedFirst<TProvider>(
     return [...configured, ...unconfigured];
   };
 
-  return [...pinConfiguredFirst(ranked), ...pinConfiguredFirst(rest)];
+  return [...ranked, ...pinConfiguredFirst(rest)];
 }
 
 export function buildProviderEntries<TProvider = Record<string, unknown>>(

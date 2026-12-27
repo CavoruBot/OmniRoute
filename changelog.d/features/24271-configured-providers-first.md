@@ -1,0 +1,1 @@
+- **feat(dashboard):** sort configured providers before unconfigured ones within each unranked provider category grid, keeping featured sponsors in their fixed rank order ([#24271](https://github.com/cheaper-inference/OmniRoute/pull/24271)) — thanks @nifengxiaofei

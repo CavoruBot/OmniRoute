@@ -67,6 +67,32 @@ test("sortProviderEntriesFeaturedFirst pins Kimi providers first, alphabetical o
   );
 });
 
+test("sortProviderEntriesFeaturedFirst keeps featured rank order when a sponsor is connected", () => {
+  const entry = (providerId: string, name: string, total: number) => ({
+    providerId,
+    provider: { id: providerId, name },
+    stats: { total },
+    displayAuthType: "apikey",
+    toggleAuthType: "apikey",
+  });
+
+  // A connected Cheaper Inference (rank 2) must not leapfrog an unconnected Kimi
+  // (rank 1). Configured-first applies only to the unranked group below them:
+  // connected "Zulu" stays ahead of unconnected "Anthropic" despite the alphabet.
+  const sorted = providerPageUtils.sortProviderEntriesFeaturedFirst([
+    entry("zulu", "Zulu", 1),
+    entry("cheaperinference", "Cheaper Inference", 1),
+    entry("anthropic", "Anthropic", 0),
+    entry("moonshot", "Kimi", 0),
+  ]);
+
+  assert.deepEqual(
+    sorted.map((e) => e.providerId),
+    ["moonshot", "cheaperinference", "zulu", "anthropic"],
+    "featured rank order is fixed; only the unranked group sorts configured providers first"
+  );
+});
+
 test("filterConfiguredProviderEntries surfaces Kimi first within a mixed category (oauth section shape)", () => {
   const entries = [
     {
