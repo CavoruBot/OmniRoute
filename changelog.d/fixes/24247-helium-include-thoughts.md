@@ -1,0 +1,1 @@
+- fix(translator): recognize Helium thinking-level models on the Antigravity path and keep `/v1beta` `includeThoughts: false` for Gemini/Antigravity targets only.

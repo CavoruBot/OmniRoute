@@ -496,9 +496,7 @@ export function translateRequest(
   if (
     sourceFormat === FORMATS.CLAUDE &&
     targetFormat !== FORMATS.CLAUDE &&
-    (targetFormat === FORMATS.OPENAI ||
-      targetFormat === FORMATS.ANTIGRAVITY ||
-      !getRequestTranslator(sourceFormat, targetFormat)) &&
+    (targetFormat === FORMATS.OPENAI || !getRequestTranslator(sourceFormat, targetFormat)) &&
     (result as { _omnirouteReasoningRule?: { effortMode?: string } })._omnirouteReasoningRule
       ?.effortMode !== "default"
   ) {
@@ -507,8 +505,10 @@ export function translateRequest(
 
   // Phase 2: Apply thinking budget control before normalization. Gemini targets receive
   // the model so a native thinkingLevel reaches the translator instead of a lossy budget.
+  // Claude -> Antigravity is excluded: claude-to-openai drops the level on the hub path.
   const readsNativeGeminiLevel =
-    targetFormat === FORMATS.GEMINI || targetFormat === FORMATS.ANTIGRAVITY;
+    targetFormat === FORMATS.GEMINI ||
+    (targetFormat === FORMATS.ANTIGRAVITY && sourceFormat !== FORMATS.CLAUDE);
   result = applyThinkingBudget(
     result,
     null,
@@ -516,6 +516,15 @@ export function translateRequest(
     normalizedProvider,
     sourceFormat === FORMATS.CLAUDE && targetFormat === FORMATS.CLAUDE
   );
+
+  // The /v1beta route carries includeThoughts on the internal OpenAI-shaped body so
+  // the Gemini translators can honor an explicit opt-out. It is not an upstream
+  // OpenAI/Anthropic field, so remove it for every non-Gemini target.
+  if (targetFormat !== FORMATS.GEMINI && targetFormat !== FORMATS.ANTIGRAVITY) {
+    const bodyWithThoughtToggle = result as Record<string, unknown>;
+    delete bodyWithThoughtToggle.includeThoughts;
+    delete bodyWithThoughtToggle.include_thoughts;
+  }
   // Explicit reasoning-routing policies are final. The marker is internal and is
   // consumed here before any provider translation can see it.
   const rule = result?._omnirouteReasoningRule;
