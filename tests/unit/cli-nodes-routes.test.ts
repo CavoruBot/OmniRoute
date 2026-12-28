@@ -78,6 +78,16 @@ test("nodes add creates a node that is reached by its prefix", async () => {
   assert.deepEqual(saved?.customHeaders, { "X-Team": "blue=1" });
 });
 
+test("nodes list prints the names of the custom headers only", async () => {
+  await nodes(
+    ...["add", "--provider", "listed-node", "--endpoint", "http://127.0.0.1:11434/v1"],
+    ...["--auth-header", "X-Team=blue=1"]
+  );
+  const { nodes: listed } = await nodes("list");
+  const node = listed.find((n: { prefix: string }) => n.prefix === "listed-node");
+  assert.deepEqual(node.customHeaders, ["X-Team"], "the value is not printed");
+});
+
 test("nodes add refuses an --auth-header without a name or a value", async () => {
   const add = ["add", "--provider", "bad-header", "--endpoint", "http://127.0.0.1:11434/v1"];
   for (const header of ["X-Team", "=blue"]) {

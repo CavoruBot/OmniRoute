@@ -27,9 +27,13 @@ function addHeader(kv, headers = {}) {
 }
 
 /** Prints the names of the custom headers only, since the values are often credentials. */
+function redactNode(node) {
+  if (!node?.customHeaders) return node;
+  return { ...node, customHeaders: Object.keys(node.customHeaders) };
+}
+
 function emitNode(node, opts) {
-  const { customHeaders, ...rest } = node;
-  emit(customHeaders ? { ...rest, customHeaders: Object.keys(customHeaders) } : rest, opts);
+  emit(redactNode(node), opts);
 }
 
 /** The node's address and the request's options. With --endpoint, a --base-url is the server's. */
@@ -96,7 +100,9 @@ export function registerNodes(program) {
         process.exit(1);
       }
       const data = await res.json();
-      emit(data.items ?? data, cmd.optsWithGlobals(), nodeSchema, data.nodes);
+      const nodes = Array.isArray(data.nodes) ? data.nodes.map(redactNode) : data.nodes;
+      const payload = data.items ?? (nodes ? { ...data, nodes } : data);
+      emit(payload, cmd.optsWithGlobals(), nodeSchema, nodes ?? payload);
     });
 
   nodes.command("get <nodeId>").action(async (id, opts, cmd) => {
