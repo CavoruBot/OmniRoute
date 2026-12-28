@@ -107,24 +107,31 @@ function isThinkingClaudeDelta(data: Record<string, unknown>): boolean {
   return type === "thinking_delta" || type === "signature_delta";
 }
 
-function observeClaudePayload(state: EmptyTurnExecution, data: Record<string, unknown>) {
+// Any opened Claude content block, thinking blocks included.
+function claudeBlockOpened(data: Record<string, unknown>): boolean {
   const openedStreamBlock = data.type === "content_block_start";
-  const openedNonThinkingStreamBlock =
-    openedStreamBlock && !isThinkingClaudeBlock(data.content_block);
   // A non-thinking delta proves a non-thinking block is streaming even when its
-  // payload is empty (e.g. an empty text_delta after a thinking block start),
-  // matching validateQuality.ts's content_block_delta tracking.
+  // payload is empty (e.g. an empty text_delta after a thinking block start).
   const openedNonThinkingDelta =
     data.type === "content_block_delta" && !isThinkingClaudeDelta(data);
   const openedMessageBlock = Array.isArray(data.content) && data.content.length > 0;
+  return openedStreamBlock || openedNonThinkingDelta || openedMessageBlock;
+}
+
+// A non-thinking block was opened, matching validateQuality.ts's tracking.
+function nonThinkingClaudeBlockOpened(data: Record<string, unknown>): boolean {
+  const openedNonThinkingStreamBlock =
+    data.type === "content_block_start" && !isThinkingClaudeBlock(data.content_block);
+  const openedNonThinkingDelta =
+    data.type === "content_block_delta" && !isThinkingClaudeDelta(data);
   const openedNonThinkingMessageBlock =
     Array.isArray(data.content) && data.content.some((block) => !isThinkingClaudeBlock(block));
-  if (openedStreamBlock || openedNonThinkingDelta || openedMessageBlock) {
-    state.openedBlock = true;
-  }
-  if (openedNonThinkingStreamBlock || openedNonThinkingDelta || openedNonThinkingMessageBlock) {
-    state.openedNonThinkingBlock = true;
-  }
+  return openedNonThinkingStreamBlock || openedNonThinkingDelta || openedNonThinkingMessageBlock;
+}
+
+function observeClaudePayload(state: EmptyTurnExecution, data: Record<string, unknown>) {
+  if (claudeBlockOpened(data)) state.openedBlock = true;
+  if (nonThinkingClaudeBlockOpened(data)) state.openedNonThinkingBlock = true;
   const delta = data.delta as Record<string, unknown> | undefined;
   const reason = data.stop_reason ?? delta?.stop_reason;
   if (NORMAL_CLAUDE_STOP_REASONS.has(reason as string)) state.normalStop = true;
