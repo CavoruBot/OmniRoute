@@ -727,6 +727,34 @@ test("unindexed text yields to terminal function calls with or without an announ
   }
 });
 
+test("indexed text before a terminal function call keeps both items", () => {
+  const message = { type: "message", id: "msg", role: "assistant", content: [] };
+  const call = {
+    type: "function_call",
+    id: "fc",
+    call_id: "c",
+    name: "lookup",
+    arguments: '{"q":"x"}',
+  };
+  const output = parseTextDeltas(
+    [message, { ...call, arguments: "" }],
+    [
+      {
+        type: "response.output_text.delta",
+        item_id: "msg",
+        output_index: 0,
+        delta: "Let me check.",
+      },
+    ],
+    [call]
+  );
+  assert.equal(output.length, 2);
+  assert.equal(output[0].id, "msg");
+  assert.equal(output[0].content[0].text, "Let me check.");
+  assert.equal(output[1].id, "fc");
+  assert.equal(output[1].arguments, '{"q":"x"}');
+});
+
 test("unindexed text never guesses between messages or replaces a complete snapshot", () => {
   const messages = ["a", "b"].map((id) => ({ type: "message", id, content: [] }));
   const delta = { type: "response.output_text.delta", delta: "draft" };
@@ -745,6 +773,14 @@ test("named text errors use the generic server error without exposing the payloa
       "Unknown server error"
     );
   }
+});
+
+test("a coded error frame keeps its rate-limit status", () => {
+  const frame = extractSSEErrorFrame(
+    'data: {"type":"error","code":"rate_limit_exceeded","message":"slow down"}\n\n'
+  );
+  assert.equal(frame?.message, "slow down");
+  assert.equal(frame?.status, 429);
 });
 
 test("buffered errors respect event boundaries and tolerate adjacent relay records", () => {

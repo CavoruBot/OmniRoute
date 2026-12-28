@@ -97,9 +97,14 @@ function shouldCheckForMidStreamError(
   if (parsed?.format === FORMATS.OPENAI) return true;
   if (parsed?.format !== FORMATS.OPENAI_RESPONSES) return false;
 
-  // A completed snapshot is authoritative. Keep failures intact for bufferedResponsesFailure
-  // (usage, codes and retry hints). Otherwise a bare error can look like truncated output.
-  return parsed.body.status !== "failed" && parsed.body.status !== "completed";
+  // A settled snapshot is authoritative. Keep failures intact for bufferedResponsesFailure
+  // (usage, codes and retry hints). A stream cut before its terminal signal is tagged
+  // truncated even though its status also reads as incomplete, so still reject a bare error
+  // there; otherwise a bare error can look like truncated output.
+  if (isTruncatedStreamBody(parsed.body)) return true;
+  return !["failed", "completed", "incomplete", "cancelled", "canceled"].includes(
+    String(parsed.body.status)
+  );
 }
 
 /**

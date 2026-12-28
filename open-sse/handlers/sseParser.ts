@@ -1,6 +1,9 @@
 import { appendToolCallArgumentDelta } from "../utils/toolCallArguments.ts";
 import { sanitizeErrorMessage } from "../utils/error.ts";
-import { classifyChoicelessErrorFrame } from "../utils/streamErrorFormat.ts";
+import {
+  classifyChoicelessErrorFrame,
+  resolveStreamErrorFrameStatus,
+} from "../utils/streamErrorFormat.ts";
 import { isIncompleteFinishReason } from "../utils/finishReason.ts";
 import { claudeServerToolUseSchema } from "../utils/claudeServerToolUse.ts";
 import { pickResponsesSnapshot } from "./sseParser/responsesSnapshot.ts";
@@ -48,8 +51,9 @@ function frameErrorStatus(err: unknown): number | undefined {
 }
 
 /**
- * Like {@link extractSSEErrorMessage}, but also returns the frame's own HTTP status (400-599)
- * when it has one, so a 429 inside an error frame keeps its class for fallback and client retry.
+ * Like {@link extractSSEErrorMessage}, but also returns an HTTP status (400-599) when the frame
+ * carries one (explicitly, or derived from a textual code like `rate_limit_exceeded`), so a 429
+ * inside an error frame keeps its class for fallback and client retry.
  */
 export function extractSSEErrorFrame(rawSSE: unknown): { message: string; status?: number } | null {
   for (const { event, data: parsed } of readSSEEvents(rawSSE, true)) {
@@ -67,7 +71,12 @@ export function extractSSEErrorFrame(rawSSE: unknown): { message: string; status
         event === "error" ? { ...record, object: "error" } : record
       );
       const text = frame && sanitizeErrorMessage(frame.message);
-      if (frame && text) return { message: text, status: frame.status };
+      if (frame && text) {
+        const status =
+          frame.status ??
+          (frame.code ? resolveStreamErrorFrameStatus({ ...frame, message: text }) : undefined);
+        return { message: text, ...(status ? { status } : {}) };
+      }
       continue;
     }
 
@@ -926,6 +935,66 @@ function withholdCutResponsesFunctionCalls(streamCut: boolean, items: unknown[])
   return items.filter((item) => toRecord(item).type !== "function_call");
 }
 
+function shouldKeepStreamedMessage(
+  item: Record<string, unknown>,
+  index: number,
+  indexedTextIndexes: Set<number>,
+  fallbackTextIndexes: Set<number>
+): boolean {
+  if (item.type !== "message" || !responsesOutputHasContent([item])) return false;
+  // Unindexed fallback deltas may be an unowned draft; explicit text (output_index or
+  // item_id) is real streamed content and must survive a terminal snapshot that omits it.
+  return indexedTextIndexes.has(index) || !fallbackTextIndexes.has(index);
+}
+
+function selectResponsesOutput(
+  pickedOutput: Record<string, unknown>[],
+  reconstructedEntries: Array<[number, Record<string, unknown>]>,
+  indexedTextIndexes: Set<number>,
+  fallbackTextIndexes: Set<number>
+): unknown[] {
+  const reconstructedOutput = reconstructedEntries.map(([, item]) => item);
+  if (pickedOutput.length === 0) return reconstructedOutput;
+  const hasMessage = pickedOutput.some((item) => item.type === "message");
+  const hasCall = pickedOutput.some((item) => item.type === "function_call");
+  if (!hasCall) {
+    // #3948 — Recover streamed text for reasoning-only snapshots. A terminal
+    // message already carries the authoritative output.
+    return !hasMessage && reconstructedOutput.some((item) => item.type === "message")
+      ? reconstructedOutput
+      : pickedOutput;
+  }
+  if (hasMessage) return pickedOutput;
+
+  // A terminal call is authoritative over unindexed draft text, but an indexed message
+  // streamed before it (e.g. "Let me check.") must stay alongside the terminal call.
+  const pickedById = new Map<string, Record<string, unknown>>();
+  const pickedByCallId = new Map<string, Record<string, unknown>>();
+  for (const item of pickedOutput) {
+    if (item.id != null) pickedById.set(String(item.id), item);
+    if (item.call_id != null) pickedByCallId.set(String(item.call_id), item);
+  }
+  const usedPicked = new Set<Record<string, unknown>>();
+  const merged: Record<string, unknown>[] = [];
+  for (const [index, item] of reconstructedEntries) {
+    const terminalItem =
+      (item.id != null ? pickedById.get(String(item.id)) : undefined) ??
+      (item.call_id != null ? pickedByCallId.get(String(item.call_id)) : undefined);
+    if (terminalItem) {
+      if (!usedPicked.has(terminalItem)) {
+        merged.push(terminalItem);
+        usedPicked.add(terminalItem);
+      }
+    } else if (shouldKeepStreamedMessage(item, index, indexedTextIndexes, fallbackTextIndexes)) {
+      merged.push(item);
+    }
+  }
+  for (const item of pickedOutput) {
+    if (!usedPicked.has(item)) merged.push(item);
+  }
+  return merged;
+}
+
 export function parseSSEToResponsesOutput(rawSSE, fallbackModel) {
   const events = readSSEEvents(rawSSE, true)
     .map((event) => toRecord(event.data))
@@ -936,22 +1005,34 @@ export function parseSSEToResponsesOutput(rawSSE, fallbackModel) {
   let terminalEventType = "";
   let latestResponse = null;
   const outputItems = new Map();
+  const indexedTextIndexes = new Set<number>();
+  const fallbackTextIndexes = new Set<number>();
 
   for (const evt of events) {
     const eventType = toString(evt?.type);
+    const explicitOutputIndex = toOutputIndex(evt.output_index);
+    const itemId = toIdString(evt.item_id);
     const outputIndex =
       eventType === "response.output_text.delta" && evt.output_index === undefined
-        ? unindexedTextTarget(outputItems, toIdString(evt.item_id))
-        : toOutputIndex(evt.output_index);
+        ? unindexedTextTarget(outputItems, itemId)
+        : explicitOutputIndex;
+    const textHasExplicitIdentity = explicitOutputIndex !== null || itemId.length > 0;
     const item = toRecord(evt?.item);
 
     if (outputIndex !== null && eventType === "response.output_item.added") {
-      outputItems.set(outputIndex, cloneResponseItem(item));
+      const added = cloneResponseItem(item);
+      outputItems.set(outputIndex, added);
+      if (added.type === "message" && responsesOutputHasContent([added])) {
+        indexedTextIndexes.add(outputIndex);
+      }
     }
 
     if (outputIndex !== null && eventType === "response.output_item.done") {
       const existing = outputItems.get(outputIndex);
       outputItems.set(outputIndex, mergeResponseItems(existing, item));
+      if (item.type === "message" && responsesOutputHasContent([item])) {
+        indexedTextIndexes.add(outputIndex);
+      }
     }
 
     if (
@@ -965,6 +1046,8 @@ export function parseSSEToResponsesOutput(rawSSE, fallbackModel) {
       if (contentIndex < 0 || contentIndex >= 4096) continue;
       const messageItem = ensureResponsesMessageItem(outputItems, outputIndex, evt.item_id);
       if (!messageItem) continue;
+      if (textHasExplicitIdentity) indexedTextIndexes.add(outputIndex);
+      else fallbackTextIndexes.add(outputIndex);
       const content = Array.isArray(messageItem.content) ? messageItem.content : [];
       const firstPart = { ...toRecord(content[contentIndex]) };
       firstPart.type = refusal ? "refusal" : "output_text";
@@ -986,6 +1069,8 @@ export function parseSSEToResponsesOutput(rawSSE, fallbackModel) {
       if (contentIndex < 0 || contentIndex >= 4096) continue;
       const messageItem = ensureResponsesMessageItem(outputItems, outputIndex, evt.item_id);
       if (!messageItem) continue;
+      if (textHasExplicitIdentity) indexedTextIndexes.add(outputIndex);
+      else fallbackTextIndexes.add(outputIndex);
       const content = Array.isArray(messageItem.content) ? messageItem.content : [];
       const firstPart = { ...toRecord(content[contentIndex]) };
       firstPart.type = refusal ? "refusal" : "output_text";
@@ -1073,10 +1158,10 @@ export function parseSSEToResponsesOutput(rawSSE, fallbackModel) {
 
   const picked = pickResponsesSnapshot(terminalResponse, latestResponse, events);
   if (!picked || typeof picked !== "object") return null;
-  const reconstructedOutput = [...outputItems.entries()]
+  const reconstructedEntries = [...outputItems.entries()]
     .sort((a, b) => a[0] - b[0])
-    .map(([, item]) => item)
-    .filter((item) => item && typeof item === "object");
+    .filter((entry) => entry[1] && typeof entry[1] === "object");
+  const reconstructedOutput = reconstructedEntries.map(([, item]) => item);
   const reconstructedById = new Map(
     reconstructedOutput.filter((item) => item.id != null).map((item) => [String(item.id), item])
   );
@@ -1089,16 +1174,12 @@ export function parseSSEToResponsesOutput(rawSSE, fallbackModel) {
         return recoverEmptyMessageSnapshot(existing, record);
       })
     : [];
-  // #3948 — Recover streamed text for reasoning-only snapshots. A terminal
-  // message or function call already carries the authoritative output.
-  const hasMessageOrCall = pickedOutput.some(
-    (item) => item.type === "message" || item.type === "function_call"
+  const chosenOutput = selectResponsesOutput(
+    pickedOutput,
+    reconstructedEntries,
+    indexedTextIndexes,
+    fallbackTextIndexes
   );
-  const chosenOutput =
-    pickedOutput.length === 0 ||
-    (!hasMessageOrCall && reconstructedOutput.some((item) => item.type === "message"))
-      ? reconstructedOutput
-      : pickedOutput;
   const statusFallback =
     terminalEventType === "response.cancelled"
       ? "cancelled"

@@ -151,6 +151,11 @@ for (const { name, tail, status } of [
     tail: 'data: {"error":\ndata: {"status":429,"message":"slow down"}}\n\n',
     status: 429,
   },
+  {
+    name: "a coded error event",
+    tail: 'data: {"type":"error","code":"rate_limit_exceeded","message":"slow down"}\n\n',
+    status: 429,
+  },
 ]) {
   test("JSON inference rejects partial text followed by " + name, async () => {
     const requests = mockStreamOnly(() => streamResponse(partial, tail));
@@ -276,4 +281,34 @@ test("JSON inference keeps a completed snapshot after a transient error frame", 
   const body = await response.json();
   assert.equal(body.status, "completed");
   assert.equal(body.output[0].content[0].text, "final");
+});
+
+test("JSON inference keeps an incomplete snapshot after a transient error frame", async () => {
+  const requests = mockStreamOnly(() =>
+    streamResponse([
+      ...partial,
+      { type: "error", error: { message: "transient noise" } },
+      {
+        type: "response.incomplete",
+        response: {
+          id: "resp_test",
+          status: "incomplete",
+          incomplete_details: { reason: "max_output_tokens" },
+          output: [
+            {
+              type: "message",
+              role: "assistant",
+              content: [{ type: "output_text", text: "partial" }],
+            },
+          ],
+        },
+      },
+    ])
+  );
+  const response = await infer(false);
+  assert.deepEqual(requests, retrySequence);
+  assert.equal(response.status, 200);
+  const body = await response.json();
+  assert.equal(body.status, "incomplete");
+  assert.equal(body.output[0].content[0].text, "partial");
 });
