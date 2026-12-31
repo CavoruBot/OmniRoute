@@ -22,7 +22,10 @@ import {
 import { rejectRetiredCommonChatGptWebProvider } from "@/lib/providers/chatgptWebRetirementResponse";
 import { normalizeChatGptWebStorageState } from "@omniroute/open-sse/utils/chatgptWebExecutorAdapter.ts";
 import { resolveProviderId } from "@/shared/constants/providers";
-import { isProviderAlreadyExistsError, supportsAtomicProviderCreation } from "@/lib/db/providers";
+import {
+  isProviderAlreadyExistsError,
+  supportsAtomicProviderCreation,
+} from "@/lib/db/providers/atomicCreation";
 
 type WebSessionImportEntry = { name: string; credential: string };
 type ActiveWebSessionRequirement = Exclude<WebSessionCredentialRequirement, { kind: "none" }>;

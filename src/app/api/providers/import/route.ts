@@ -34,7 +34,10 @@ import { getProxyForLevel } from "@/lib/db/settings";
 import { resolveProxyForProvider } from "@/lib/db/proxies";
 import { runWithProxyContext } from "@omniroute/open-sse/utils/proxyFetch.ts";
 import { rejectRetiredCommonChatGptWebProvider } from "@/lib/providers/chatgptWebRetirementResponse";
-import { isProviderAlreadyExistsError, supportsAtomicProviderCreation } from "@/lib/db/providers";
+import {
+  isProviderAlreadyExistsError,
+  supportsAtomicProviderCreation,
+} from "@/lib/db/providers/atomicCreation";
 
 type ImportEntry = {
   provider: string;

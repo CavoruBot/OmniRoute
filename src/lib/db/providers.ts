@@ -77,7 +77,11 @@ import {
   isMatchingOauthIdentity,
   isWebCookieProviderId,
 } from "./webSessionDedup";
-import { LOCAL_PROVIDERS, resolveProviderId } from "@/shared/constants/providers";
+import { LOCAL_PROVIDERS } from "@/shared/constants/providers";
+import {
+  insertAtomicProviderConnection,
+  prepareCreateProviderConnection,
+} from "./providers/atomicCreation";
 import { pickCodexConnectionForUser } from "@/lib/oauth/utils/codexConnectionSelection";
 import { isMicrosoftDesignerWebRetiredProviderId } from "@/shared/constants/designerWebRetirement";
 import { reconcileCodexUsageHistory } from "./providers/usageIdentityReconciliation";
@@ -559,21 +563,6 @@ function findExistingCookieConnection(
   return null;
 }
 
-/** sql.js keeps private process images and cannot serialize competing file writers. */
-export function supportsAtomicProviderCreation(): boolean {
-  const { driver } = getDbInstance();
-  return driver === "better-sqlite3" || driver === "node:sqlite" || driver === "bun:sqlite";
-}
-
-export function isProviderAlreadyExistsError(error: unknown): boolean {
-  return (
-    !!error &&
-    typeof error === "object" &&
-    "code" in error &&
-    (error as { code?: unknown }).code === "PROVIDER_ALREADY_EXISTS"
-  );
-}
-
 // A refused activation must not erase why the connection was off. Check
 // membership inside the write transaction, for edits and re-imports alike.
 function preserveQuarantine(
@@ -592,22 +581,8 @@ function preserveQuarantine(
 }
 
 export async function createProviderConnection(data: JsonRecord) {
-  const { createIfProviderAbsent, ...connectionData } = data;
-  if (createIfProviderAbsent !== undefined && typeof createIfProviderAbsent !== "boolean") {
-    throw new Error("createIfProviderAbsent must be a boolean");
-  }
-  data = connectionData;
-  if (createIfProviderAbsent) {
-    if (!supportsAtomicProviderCreation()) {
-      throw Object.assign(
-        new Error("Atomic provider creation is unsupported by this database driver"),
-        {
-          code: "ATOMIC_PROVIDER_CREATION_UNSUPPORTED",
-        }
-      );
-    }
-    data = { ...data, provider: resolveProviderId(String(data.provider)) };
-  }
+  const { createIfProviderAbsent, data: preparedData } = prepareCreateProviderConnection(data);
+  data = preparedData;
   // Omission must remain omission through the existing-row merge (including
   // internal callers that supply an optional property with value undefined).
   if (data.proxyEnabled === undefined) {
@@ -974,21 +949,9 @@ export async function createProviderConnection(data: JsonRecord) {
 
   const providerId = toStringOrNull(data.provider);
   if (createIfProviderAbsent) {
-    // Acquire SQLite's write lock BEFORE reading, including across DB connections.
-    // The absence check and insert are synchronous in the same transaction.
-    db.immediate(() => {
-      // Legacy imports may have stored aliases. Compare canonical identities without
-      // decrypting, updating, or reordering any existing connection.
-      const storedProviders = db
-        .prepare<{ provider: string }>("SELECT DISTINCT provider FROM provider_connections")
-        .all();
-      if (storedProviders.some((row) => resolveProviderId(row.provider) === providerId)) {
-        throw Object.assign(new Error("A connection for this provider already exists"), {
-          code: "PROVIDER_ALREADY_EXISTS",
-        });
-      }
-      _insertConnectionRow(db, encryptConnectionFields({ ...connection }));
-    });
+    insertAtomicProviderConnection(db, providerId, () =>
+      _insertConnectionRow(db, encryptConnectionFields({ ...connection }))
+    );
   } else {
     // One transaction: a failed renumber must not leave a half-renumbered pool behind the new row.
     db.transaction(() => {
